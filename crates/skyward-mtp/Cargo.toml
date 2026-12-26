@@ -1,0 +1,23 @@
+[package]
+name = "skyward-mtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-bundle-always"] }
+libc = { workspace = true }
+skyward-block = { path = "../skyward-block" }
+skyward-files = { path = "../skyward-files" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+skyward-sys = { path = "../skyward-sys" }
+
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+zerocopy = { version = "0.8.63", features = ["derive"] }

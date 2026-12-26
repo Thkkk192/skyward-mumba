@@ -1,0 +1,3997 @@
+use crate::canvas::Canvas;
+use crate::color::{Rgba, blend_over, mix, over};
+use crate::fmt;
+use crate::font::{Face, Fonts};
+use crate::geom::Rect;
+use crate::icons::{self, Icon};
+use crate::lang::Lang;
+use crate::sprite::Sprite;
+use crate::texts;
+use crate::theme::Theme;
+use std::f32::consts::FRAC_PI_4;
+use unicode_script::{Script, UnicodeScript};
+
+pub struct Block {
+    pub bottom: f32,
+    pub rows: Vec<Rect>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tone {
+    pub card: Rgba,
+    pub text: Rgba,
+    pub sub: Rgba,
+    pub value: Rgba,
+    pub chevron: Rgba,
+    pub caption: Rgba,
+}
+
+impl Tone {
+    pub fn page(t: &Theme) -> Tone {
+        let p = &t.pal;
+        Tone {
+            card: p.card,
+            text: p.text,
+            sub: p.subtitle,
+            value: p.value,
+            chevron: p.chevron,
+            caption: p.spec_label,
+        }
+    }
+
+    pub fn hero(t: &Theme) -> Tone {
+        let h = &t.hero;
+        Tone {
+            card: h.card,
+            text: h.title,
+            sub: h.value,
+            value: h.value,
+            chevron: h.chevron,
+            caption: h.value,
+        }
+    }
+}
+
+fn chevron(c: &mut Canvas, t: &Theme, right: f32, cy: f32, color: Rgba) {
+    let m = &t.m;
+    let (w, h, sw) = (m.chevron_w, m.chevron_h, m.chevron_stroke);
+    let x0 = right - w + sw / 2.0;
+    let x1 = right - sw / 2.0;
+    c.line(x0, cy - h / 2.0 + sw / 2.0, x1, cy, sw, color);
+    c.line(x1, cy, x0, cy + h / 2.0 - sw / 2.0, sw, color);
+}
+
+const NO_LINE_START: &str =
+    "，。、；：！？）」』》%,.;:!?)]>”…ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ";
+
+const NO_LINE_END: &str = "（「『《([<“¿¡";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Opens,
+
+    Closes,
+    Neither,
+}
+
+fn edges(text: &[char]) -> Vec<Edge> {
+    let (mut low, mut left, mut right) = (false, false, false);
+    text.iter()
+        .map(|&ch| match ch {
+            '„' => {
+                low = true;
+                Edge::Opens
+            }
+            '“' | '”' if low => {
+                low = false;
+                Edge::Closes
+            }
+            '«' if right => {
+                right = false;
+                Edge::Closes
+            }
+            '«' => {
+                left = true;
+                Edge::Opens
+            }
+            '»' if left => {
+                left = false;
+                Edge::Closes
+            }
+            '»' => {
+                right = true;
+                Edge::Opens
+            }
+            ch if NO_LINE_END.contains(ch) => Edge::Opens,
+            ch if NO_LINE_START.contains(ch) => Edge::Closes,
+            _ => Edge::Neither,
+        })
+        .collect()
+}
+
+fn in_word(ch: char) -> bool {
+    let spaced = ch.is_alphanumeric()
+        && !matches!(
+            ch.script(),
+            Script::Han | Script::Hiragana | Script::Katakana
+        );
+    spaced
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | ':' | '\'' | '’' | '\u{a0}' | '\u{202f}'
+        )
+}
+
+pub(crate) fn wrap(c: &Canvas, face: &Face, text: &str, px: f32, max_w: f32) -> Vec<String> {
+    let text: Vec<char> = text.chars().collect();
+    let edges = edges(&text);
+    let said = |line: &[usize]| line.iter().map(|&k| text[k]).collect::<String>();
+    let mut lines = Vec::new();
+
+    let mut line: Vec<usize> = Vec::new();
+    for (i, &ch) in text.iter().enumerate() {
+        let mut probe = said(&line);
+        probe.push(ch);
+        if !line.is_empty() && c.text_width(face, &probe, px) > max_w {
+            if edges[i] == Edge::Closes {
+                line.push(i);
+                continue;
+            }
+
+            let mut split = line.len();
+            if in_word(ch) {
+                let run = line.iter().rev().take_while(|&&k| in_word(text[k])).count();
+                match (run, line.len() - run) {
+                    (0, _) => {}
+                    (_, 0) => {
+                        if let Some(slash) = line
+                            .iter()
+                            .rposition(|&k| text[k] == '/')
+                            .filter(|&s| s > 0)
+                        {
+                            split = slash + 1;
+                        }
+                    }
+                    (_, start) => split = start,
+                }
+            }
+            if split > 1 && edges[line[split - 1]] == Edge::Opens {
+                split -= 1;
+            }
+            let rest = line.split_off(split);
+            lines.push(said(&line).trim_end().to_string());
+            line = rest;
+            if !(line.is_empty() && ch == ' ') {
+                line.push(i);
+            }
+        } else {
+            line.push(i);
+        }
+    }
+    let line = said(&line);
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+pub struct Bar<'a> {
+    pub clock: &'a str,
+    pub battery: Option<(u8, Option<Bolt>)>,
+
+    pub data: Option<bool>,
+
+    pub slot: Option<&'a str>,
+
+    pub temp: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bolt {
+    Charging,
+    Quick,
+}
+
+pub const LOW_BATTERY: u8 = 20;
+
+pub fn status_bar(c: &mut Canvas, t: &Theme, f: &Fonts, bar: &Bar, ink: Rgba) {
+    let m = &t.m;
+    let cy = m.status_cy;
+
+    c.text(
+        &f.status,
+        bar.clock,
+        m.status_x,
+        cy + m.status_px * 0.36,
+        m.status_px,
+        ink,
+        None,
+    );
+    let mut right = m.w as f32 - m.status_right;
+    if let Some((level, charging)) = bar.battery {
+        if let Some(kind) = charging {
+            let x = m.w as f32 - m.status_bolt_right - m.dp(BOLT_W_DP);
+            let (art, ox, oy) = bolt(t, kind, x, cy);
+            c.lay(&art, ox, oy, 1.0);
+            right = x - m.dp(2.42);
+        }
+        let (art, ox, oy) = battery(t, f, level, charging.is_some(), right, cy);
+        c.lay(&art, ox, oy, 1.0);
+        right -= m.dp(BATTERY_W_DP + BATTERY_CAP_DP);
+    }
+
+    let gap = m.dp(MARK_GAP_DP);
+    let mut left = right;
+    if let Some(open) = bar.data {
+        let (art, ox, oy, w) = lock_mark(t, open, left - gap, cy, ink);
+        c.lay(&art, ox, oy, 1.0);
+        left -= gap + w;
+    }
+    if let Some(slot) = bar.slot {
+        let (art, ox, oy, w) = badge(t, f, slot, left - gap, cy, ink);
+        c.lay(&art, ox, oy, 1.0);
+        left -= gap + w;
+    }
+    if let Some(tenths) = bar.temp {
+        left = speed(c, t, f, &fmt::degrees(tenths), "°C", left - gap, cy, ink);
+    }
+    let _ = left;
+}
+
+const MARK_GAP_DP: f32 = 4.33;
+
+const SMOOTH_CORNER: [[(f32, f32); 4]; 3] = [
+    [(-1.0, 0.0), (-0.65, 0.0), (-0.475, 0.0), (-0.341, 0.068)],
+    [
+        (-0.341, 0.068),
+        (-0.2236, 0.128),
+        (-0.128, 0.2236),
+        (-0.068, 0.341),
+    ],
+    [(-0.068, 0.341), (0.0, 0.475), (0.0, 0.65), (0.0, 1.0)],
+];
+
+const SMOOTH_STEPS: usize = 4;
+
+fn cubic([p0, p1, p2, p3]: [(f32, f32); 4], s: f32) -> (f32, f32) {
+    let r = 1.0 - s;
+    let (a, b, c, d) = (r * r * r, 3.0 * r * r * s, 3.0 * r * s * s, s * s * s);
+    (
+        a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
+        a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
+    )
+}
+
+fn smooth_rect(x: f32, y: f32, w: f32, h: f32, bend: f32) -> Vec<(f32, f32)> {
+    let corners = [
+        ((x + w, y), (1.0, 0.0), (0.0, 1.0)),
+        ((x + w, y + h), (0.0, 1.0), (-1.0, 0.0)),
+        ((x, y + h), (-1.0, 0.0), (0.0, -1.0)),
+        ((x, y), (0.0, -1.0), (1.0, 0.0)),
+    ];
+    let mut pts = Vec::with_capacity(4 * (3 * SMOOTH_STEPS + 1));
+    for ((kx, ky), (ax, ay), (bx, by)) in corners {
+        let at =
+            |(u, v): (f32, f32)| (kx + (u * ax + v * bx) * bend, ky + (u * ay + v * by) * bend);
+        for piece in SMOOTH_CORNER {
+            pts.extend((0..SMOOTH_STEPS).map(|k| at(cubic(piece, k as f32 / SMOOTH_STEPS as f32))));
+        }
+        pts.push(at(SMOOTH_CORNER[2][3]));
+    }
+    pts
+}
+
+fn knock_out(shape: &Canvas, cut: &Canvas, ink: Rgba) -> Canvas {
+    let mut art = Canvas::new(shape.w, shape.h);
+    for (i, px) in art.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (a, hole) = (shape.data[i * 4 + 3] as u32, cut.data[i * 4 + 3] as u32);
+        *px = [
+            ink.r,
+            ink.g,
+            ink.b,
+            (a * (255 - hole) / 255 * ink.a as u32 / 255) as u8,
+        ];
+    }
+    art
+}
+
+const BADGE_DP: f32 = 12.67;
+const BADGE_BEND_DP: f32 = 3.27;
+const BADGE_CAP_DP: f32 = 6.6;
+
+fn badge(
+    t: &Theme,
+    f: &Fonts,
+    letter: &str,
+    right: f32,
+    cy: f32,
+    ink: Rgba,
+) -> (Canvas, i32, i32, f32) {
+    let m = &t.m;
+    let side = m.dp(BADGE_DP);
+
+    let px = m.dp(BADGE_CAP_DP) * 100.0 / f.speed.cap(100.0);
+    let (ox, oy) = (
+        (right - side - 1.0).floor(),
+        (cy - side / 2.0 - 1.0).floor(),
+    );
+    let n = ((right - ox + 1.0).ceil() as u32).max((cy + side / 2.0 - oy + 1.0).ceil() as u32);
+    let (x, top) = (right - side - ox, cy - side / 2.0 - oy);
+    let white = Rgba::rgb(255, 255, 255);
+    let mut shape = Canvas::new(n, n);
+    shape.fill_convex(&smooth_rect(x, top, side, side, m.dp(BADGE_BEND_DP)), white);
+
+    let mut cut = Canvas::new(n, n);
+    let (l, r) = f.speed.ink_span(letter, px);
+    cut.text(
+        &f.speed,
+        letter,
+        x + side / 2.0 - (l + r) / 2.0,
+        top + (side + m.dp(BADGE_CAP_DP)) / 2.0,
+        px,
+        white,
+        None,
+    );
+    (knock_out(&shape, &cut, ink), ox as i32, oy as i32, side)
+}
+
+const LOCK_MARK_H_DP: f32 = 12.67;
+const LOCK_BODY_W_DP: f32 = 10.0;
+const LOCK_BODY_H_DP: f32 = 7.0;
+const LOCK_BEND_DP: f32 = 2.0;
+const LOCK_STROKE_DP: f32 = 1.5;
+const LOCK_SHACKLE_W_DP: f32 = 7.0;
+const LOCK_RISE_DP: f32 = 2.3;
+const LOCK_STUB_DP: f32 = 0.9;
+const KEYHOLE_R_DP: f32 = 1.0;
+const KEYHOLE_SLOT_DP: (f32, f32) = (0.9, 1.9);
+
+fn lock_mark(t: &Theme, open: bool, right: f32, cy: f32, ink: Rgba) -> (Canvas, i32, i32, f32) {
+    let m = &t.m;
+    let (w, h, bh, sw) = (
+        m.dp(LOCK_BODY_W_DP),
+        m.dp(LOCK_MARK_H_DP),
+        m.dp(LOCK_BODY_H_DP),
+        m.dp(LOCK_STROKE_DP),
+    );
+
+    let top = cy - h / 2.0;
+    let (ox, oy) = (
+        (right - w - 1.0).floor(),
+        (top - m.dp(LOCK_RISE_DP) - 1.0).floor(),
+    );
+    let (cw, ch) = (
+        (right - ox + 1.0).ceil() as u32,
+        (top + h - oy + 1.0).ceil() as u32,
+    );
+    let (x, top) = (right - w - ox, top - oy);
+    let (mid, body) = (x + w / 2.0, top + h - bh);
+
+    let r = (m.dp(LOCK_SHACKLE_W_DP) - sw) / 2.0;
+    let crown = top + sw / 2.0 + r - if open { m.dp(LOCK_RISE_DP) } else { 0.0 };
+    let white = Rgba::rgb(255, 255, 255);
+    let mut shape = Canvas::new(cw, ch);
+    shape.fill_convex(&smooth_rect(x, body, w, bh, m.dp(LOCK_BEND_DP)), white);
+    shape.stroke_arc(
+        mid,
+        crown,
+        r,
+        std::f32::consts::PI,
+        std::f32::consts::PI,
+        sw,
+        white,
+    );
+    shape.line(mid - r, crown, mid - r, body + sw, sw, white);
+    let foot = if open {
+        crown + m.dp(LOCK_STUB_DP)
+    } else {
+        body + sw
+    };
+    shape.line(mid + r, crown, mid + r, foot, sw, white);
+    let mut hole = Canvas::new(cw, ch);
+    let (round, (slot_w, slot_h)) = (
+        body + bh * 0.42,
+        (m.dp(KEYHOLE_SLOT_DP.0), m.dp(KEYHOLE_SLOT_DP.1)),
+    );
+    hole.fill_circle(mid, round, m.dp(KEYHOLE_R_DP), white);
+    hole.fill_round_rect(
+        mid - slot_w / 2.0,
+        round,
+        slot_w,
+        slot_h,
+        slot_w / 2.0,
+        white,
+    );
+    (knock_out(&shape, &hole, ink), ox as i32, oy as i32, w)
+}
+
+const SPEED_PX_DP: f32 = 6.9;
+const SPEED_UNIT_PX_DP: f32 = 6.23;
+const SPEED_BASES_DP: (f32, f32) = (-2.03, 5.97);
+
+#[allow(clippy::too_many_arguments)]
+fn speed(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    figures: &str,
+    unit: &str,
+    right: f32,
+    cy: f32,
+    ink: Rgba,
+) -> f32 {
+    let m = &t.m;
+    let (px, unit_px) = (m.dp(SPEED_PX_DP), m.dp(SPEED_UNIT_PX_DP));
+
+    let (a, b) = (
+        f.speed.ink_span(figures, px),
+        f.speed.ink_span(unit, unit_px),
+    );
+    let wide = (a.1 - a.0).max(b.1 - b.0);
+    let mid = right - wide / 2.0;
+    c.text(
+        &f.speed,
+        figures,
+        mid - (a.0 + a.1) / 2.0,
+        cy + m.dp(SPEED_BASES_DP.0),
+        px,
+        ink,
+        None,
+    );
+    c.text(
+        &f.speed,
+        unit,
+        mid - (b.0 + b.1) / 2.0,
+        cy + m.dp(SPEED_BASES_DP.1),
+        unit_px,
+        ink,
+        None,
+    );
+    right - wide
+}
+
+const BOLT_W_DP: f32 = 8.0;
+const BOLT_H_DP: f32 = 20.0;
+const BATTERY_W_DP: f32 = 21.75;
+const BATTERY_CAP_DP: f32 = 1.3;
+
+#[derive(Clone, Copy)]
+enum Piece {
+    Line(f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+}
+
+type Contour = ((f32, f32), &'static [Piece]);
+
+const BOLT: Contour = (
+    (4.923, 4.722),
+    &[
+        Piece::Cubic(5.033, 4.722, 5.113, 4.827, 5.083, 4.933),
+        Piece::Line(3.902, 9.162),
+        Piece::Line(5.655, 9.162),
+        Piece::Cubic(5.902, 9.162, 6.026, 9.162, 6.091, 9.213),
+        Piece::Cubic(6.148, 9.258, 6.181, 9.325, 6.183, 9.397),
+        Piece::Cubic(6.185, 9.48, 6.11, 9.579, 5.962, 9.777),
+        Piece::Line(1.882, 15.217),
+        Piece::Cubic(1.853, 15.256, 1.808, 15.278, 1.761, 15.278),
+        Piece::Cubic(1.661, 15.278, 1.588, 15.182, 1.615, 15.086),
+        Piece::Line(2.81, 10.838),
+        Piece::Line(0.794, 10.838),
+        Piece::Cubic(0.54, 10.838, 0.413, 10.838, 0.347, 10.785),
+        Piece::Cubic(0.29, 10.74, 0.256, 10.671, 0.256, 10.598),
+        Piece::Cubic(0.256, 10.514, 0.335, 10.415, 0.493, 10.215),
+        Piece::Line(4.792, 4.785),
+        Piece::Cubic(4.823, 4.745, 4.872, 4.722, 4.923, 4.722),
+    ],
+);
+const QUICK_BOLT: Contour = (
+    (4.557, 5.191),
+    &[
+        Piece::Cubic(4.75, 4.68, 4.847, 4.425, 4.792, 4.348),
+        Piece::Cubic(4.763, 4.307, 4.718, 4.281, 4.668, 4.275),
+        Piece::Cubic(4.575, 4.265, 4.399, 4.474, 4.048, 4.893),
+        Piece::Line(0.652, 8.942),
+        Piece::Cubic(0.423, 9.215, 0.308, 9.352, 0.32, 9.468),
+        Piece::Cubic(0.326, 9.531, 0.354, 9.591, 0.398, 9.636),
+        Piece::Cubic(0.48, 9.719, 0.658, 9.719, 1.015, 9.719),
+        Piece::Line(2.404, 9.719),
+        Piece::Line(0.8, 12.061),
+        Piece::Cubic(0.619, 12.326, 0.529, 12.458, 0.546, 12.568),
+        Piece::Cubic(0.556, 12.628, 0.585, 12.683, 0.629, 12.725),
+        Piece::Cubic(0.71, 12.802, 0.87, 12.802, 1.191, 12.802),
+        Piece::Line(2.361, 12.802),
+        Piece::Line(1.604, 14.811),
+        Piece::Cubic(1.412, 15.321, 1.315, 15.576, 1.37, 15.653),
+        Piece::Cubic(1.399, 15.693, 1.444, 15.72, 1.494, 15.725),
+        Piece::Cubic(1.588, 15.735, 1.763, 15.526, 2.113, 15.108),
+        Piece::Line(5.509, 11.057),
+        Piece::Cubic(5.737, 10.784, 5.852, 10.648, 5.841, 10.532),
+        Piece::Cubic(5.834, 10.468, 5.807, 10.409, 5.762, 10.363),
+        Piece::Cubic(5.68, 10.28, 5.502, 10.28, 5.146, 10.28),
+        Piece::Line(3.761, 10.28),
+        Piece::Line(5.361, 7.938),
+        Piece::Cubic(5.542, 7.673, 5.632, 7.541, 5.614, 7.432),
+        Piece::Cubic(5.605, 7.371, 5.576, 7.316, 5.531, 7.274),
+        Piece::Cubic(5.451, 7.198, 5.291, 7.198, 4.971, 7.198),
+        Piece::Line(3.799, 7.198),
+        Piece::Line(4.557, 5.191),
+    ],
+);
+
+fn bolt(t: &Theme, kind: Bolt, x: f32, cy: f32) -> (Canvas, i32, i32) {
+    let m = &t.m;
+    let (start, pieces) = match kind {
+        Bolt::Charging => BOLT,
+        Bolt::Quick => QUICK_BOLT,
+    };
+
+    let (ox, oy) = (x.round(), (cy - m.dp(BOLT_H_DP) / 2.0).round());
+    let (w, h) = (m.dp(BOLT_W_DP).ceil() as u32, m.dp(BOLT_H_DP).ceil() as u32);
+    let at = |(u, v): (f32, f32)| ab_glyph_rasterizer::point(m.dp(u), m.dp(v));
+    let mut fill = ab_glyph_rasterizer::Rasterizer::new(w as usize, h as usize);
+    let mut from = at(start);
+    for piece in pieces {
+        from = match *piece {
+            Piece::Line(u, v) => {
+                fill.draw_line(from, at((u, v)));
+                at((u, v))
+            }
+            Piece::Cubic(a, b, c, d, u, v) => {
+                fill.draw_cubic(from, at((a, b)), at((c, d)), at((u, v)));
+                at((u, v))
+            }
+        };
+    }
+    fill.draw_line(from, at(start));
+    let ink = t.pal.battery.bolt;
+    let mut art = Canvas::new(w, h);
+    fill.for_each_pixel_2d(|px, py, cover| {
+        let i = ((py * w + px) * 4) as usize;
+        let a = (cover.clamp(0.0, 1.0) * ink.a as f32).round() as u8;
+        art.data[i..i + 4].copy_from_slice(&[ink.r, ink.g, ink.b, a]);
+    });
+    (art, ox as i32, oy as i32)
+}
+
+fn battery(
+    t: &Theme,
+    f: &Fonts,
+    level: u8,
+    plugged: bool,
+    right: f32,
+    cy: f32,
+) -> (Canvas, i32, i32) {
+    let m = &t.m;
+    let ink = t.pal.battery;
+    let (bw, bh, cap_w, cap_h) = (
+        m.dp(BATTERY_W_DP),
+        m.dp(12.1),
+        m.dp(BATTERY_CAP_DP),
+        m.dp(4.25),
+    );
+    let left = right - bw - cap_w;
+    let (ox, oy) = ((left - 1.0).floor(), (cy - bh / 2.0 - 1.0).floor());
+    let (w, h) = (
+        (right - ox + 1.0).ceil() as u32,
+        (cy + bh / 2.0 - oy + 1.0).ceil() as u32,
+    );
+    let (x, top, mid) = (left - ox, cy - bh / 2.0 - oy, cy - oy);
+
+    let white = Rgba::rgb(255, 255, 255);
+    let mut shape = Canvas::new(w, h);
+    shape.fill_round_rect(x, top, bw, bh, m.dp(3.7), white);
+    shape.fill_round_rect(
+        x + bw - cap_w,
+        mid - cap_h / 2.0,
+        cap_w * 2.0,
+        cap_h,
+        cap_w,
+        white,
+    );
+    let mut digits = Canvas::new(w, h);
+    digits.text_center(
+        &f.strong,
+        &level.to_string(),
+        x + bw / 2.0,
+        mid,
+        m.dp(9.7),
+        white,
+    );
+
+    let edge = x + (bw + cap_w) * level as f32 / 100.0;
+    let low = !plugged && level < LOW_BATTERY;
+    let fill = if plugged {
+        ink.charging
+    } else if low {
+        ink.low
+    } else {
+        ink.level
+    };
+    let mut art = Canvas::new(w, h);
+    for (i, px) in art.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = shape.data[i * 4 + 3] as f32 / 255.0;
+        if a == 0.0 {
+            continue;
+        }
+        let k = (edge - (i as u32 % w) as f32).clamp(0.0, 1.0);
+        let base = mix(ink.empty, fill, k);
+        *px = [base.r, base.g, base.b, base.a];
+        let d = digits.data[i * 4 + 3] as f32 / 255.0;
+        if plugged || low {
+            blend_over(px, white, d);
+        } else {
+            px[3] = (px[3] as f32 * (1.0 - d)).round() as u8;
+        }
+        px[3] = (px[3] as f32 * a).round() as u8;
+    }
+    (art, ox as i32, oy as i32)
+}
+
+pub fn back_arrow(c: &mut Canvas, t: &Theme, color: Rgba) {
+    arrow_at(c, t, 0.0, 0.0, color);
+}
+
+fn arrow_at(c: &mut Canvas, t: &Theme, dx: f32, dy: f32, color: Rgba) {
+    let m = &t.m;
+    let (x, cy, w, h, sw) = (
+        m.back_x + dx,
+        m.back_cy + dy,
+        m.back_w,
+        m.back_h,
+        m.back_stroke,
+    );
+    let (tip, end) = (x + sw / 2.0, x + w - sw / 2.0);
+    c.line(tip, cy, end, cy - h / 2.0 + sw / 2.0, sw, color);
+    c.line(tip, cy, end, cy + h / 2.0 - sw / 2.0, sw, color);
+}
+
+pub fn back_rect(t: &Theme) -> Rect {
+    let m = &t.m;
+    Rect::new(
+        0.0,
+        m.back_cy - m.dp(28.0),
+        m.back_x + m.back_w + m.dp(24.0),
+        m.dp(56.0),
+    )
+}
+
+pub fn back_cue_depth(t: &Theme, travel: f32) -> f32 {
+    let d = (travel / t.m.px_per_dp).clamp(0.0, 272.6);
+    t.m.dp(0.3096 * d - 5.679e-4 * d * d)
+}
+
+pub fn back_cue(c: &mut Canvas, t: &Theme, from_left: bool, cy: f32, depth: f32, arrow: bool) {
+    const FILL: Rgba = Rgba::rgb(48, 48, 48);
+    const RIM: Rgba = Rgba::rgb(117, 170, 246);
+    let m = &t.m;
+    if depth <= 0.0 {
+        return;
+    }
+
+    let sigma = m.dp(60.7);
+    let rim = m.dp(0.77);
+    let taper = |dy: f32, from: f32| {
+        let k = ((dy.abs() - from) / m.dp(24.0)).clamp(0.0, 1.0);
+        1.0 - k * k * (3.0 - 2.0 * k)
+    };
+    let (fill_from, rim_from) = (m.dp(93.0), m.dp(111.0));
+    let reach = rim_from + m.dp(24.0);
+    let span = |c: &mut Canvas, y: i32, w: f32, color: Rgba| {
+        let full = w.floor() as i32;
+        for i in 0..=full {
+            let cov = if i < full { 1.0 } else { w - full as f32 };
+            let x = if from_left { i } else { m.w as i32 - 1 - i };
+            c.blend(x, y, color, cov);
+        }
+    };
+    for y in (cy - reach).floor() as i32..(cy + reach).ceil() as i32 {
+        let dy = y as f32 + 0.5 - cy;
+        let fill = depth * (-(dy / sigma).powi(2)).exp() * taper(dy, fill_from);
+        span(c, y, fill + rim * taper(dy, rim_from), RIM);
+        span(c, y, fill, FILL);
+    }
+    if arrow {
+        let (w, h, sw) = (m.dp(6.0), m.dp(12.7), m.dp(2.1));
+        let cx = if from_left {
+            0.53 * depth
+        } else {
+            m.w as f32 - 0.53 * depth
+        };
+        let (tip, end) = (cx - w / 2.0 + sw / 2.0, cx + w / 2.0 - sw / 2.0);
+        let white = Rgba::rgb(255, 255, 255);
+        c.line(tip, cy, end, cy - h / 2.0 + sw / 2.0, sw, white);
+        c.line(tip, cy, end, cy + h / 2.0 - sw / 2.0, sw, white);
+    }
+}
+
+fn blur_room(t: &Theme) -> f32 {
+    t.m.dp(14.0)
+}
+
+pub fn big_title(t: &Theme, f: &Fonts, title: &str) -> Sprite {
+    let m = &t.m;
+    let pad = blur_room(t);
+
+    let px = Canvas::new(0, 0).fitting(
+        &f.title,
+        title,
+        m.title_px,
+        m.w as f32 - m.title_x - m.margin,
+    );
+    let w = Canvas::new(0, 0).text_width(&f.title, title, px);
+    let top = if px == m.title_px {
+        m.title_top
+    } else {
+        m.title_top - f.title.ink(m.title_px).0 + f.title.ink(px).0
+    };
+    let (x, y) = (m.title_x - pad, m.title_top - pad);
+    let size = (
+        (w + pad * 2.0).ceil() as u32,
+        (m.title_px * 1.4 + pad * 2.0).ceil() as u32,
+    );
+    Sprite::capture(x, y, size.0, size.1, |c, dx, dy| {
+        c.text_top(
+            &f.title,
+            title,
+            m.title_x + dx,
+            top + dy,
+            px,
+            Rgba::rgb(0, 0, 0),
+            None,
+        );
+    })
+}
+
+const SMALL_TITLE_SIDE: f32 = 60.0;
+
+pub fn small_title(t: &Theme, f: &Fonts, title: &str) -> Sprite {
+    let m = &t.m;
+    let pad = blur_room(t);
+
+    let px = Canvas::new(0, 0).fitting(
+        &f.heading,
+        title,
+        m.account_title_px,
+        m.w as f32 - m.dp(SMALL_TITLE_SIDE) * 2.0,
+    );
+    let w = Canvas::new(0, 0).text_width(&f.heading, title, px);
+    let h = m.account_title_px * 1.5;
+    let (x, y) = ((m.w as f32 - w) / 2.0 - pad, m.back_cy - h / 2.0 - pad);
+    Sprite::capture(
+        x,
+        y,
+        (w + pad * 2.0).ceil() as u32,
+        (h + pad * 2.0).ceil() as u32,
+        |c, dx, dy| {
+            c.text_center(
+                &f.heading,
+                title,
+                m.w as f32 / 2.0 + dx,
+                m.back_cy + dy,
+                px,
+                Rgba::rgb(0, 0, 0),
+            );
+        },
+    )
+}
+
+pub fn bar_bottom(t: &Theme) -> f32 {
+    t.m.back_cy + t.m.dp(28.0)
+}
+
+pub const BAR_MASK: [(f32, f32); 17] = [
+    (0.0, 0.98),
+    (0.5, 0.98),
+    (0.555, 0.97),
+    (0.605, 0.94),
+    (0.65, 0.91),
+    (0.69, 0.86),
+    (0.725, 0.8),
+    (0.76, 0.74),
+    (0.785, 0.67),
+    (0.815, 0.59),
+    (0.84, 0.51),
+    (0.865, 0.42),
+    (0.89, 0.34),
+    (0.915, 0.25),
+    (0.94, 0.16),
+    (0.97, 0.08),
+    (1.0, 0.0),
+];
+
+pub const ABOUT_BAR_MASK: [(f32, f32); 5] = [
+    (0.0, 1.0),
+    (0.52, 0.98),
+    (0.74, 0.8),
+    (0.85, 0.5),
+    (1.0, 0.0),
+];
+
+pub fn bar_mask(c: &mut Canvas, t: &Theme, stops: &[(f32, f32)], color: Rgba, level: f32) {
+    mask(c, bar_bottom(t) + t.m.dp(20.0), stops, color, level, 0..0);
+}
+
+const STRIP_FADE_DP: f32 = 40.0;
+
+pub fn strip_mask(c: &mut Canvas, t: &Theme, color: Rgba, level: f32, top: f32, bottom: f32) {
+    let h = bottom + t.m.dp(STRIP_FADE_DP);
+    let s = bottom / h;
+
+    let (solid, _) = BAR_MASK
+        .iter()
+        .rev()
+        .find(|&&(_, a)| a == BAR_MASK[0].1)
+        .expect("the bar mask starts solid");
+    let mut stops = vec![(0.0, BAR_MASK[0].1)];
+    stops.extend(
+        BAR_MASK
+            .iter()
+            .filter(|&&(p, _)| p >= *solid)
+            .map(|&(p, a)| (s + (p - solid) / (1.0 - solid) * (1.0 - s), a)),
+    );
+    mask(
+        c,
+        h,
+        &stops,
+        color,
+        level,
+        top.max(0.0) as u32..bottom.max(0.0) as u32,
+    );
+}
+
+fn mask(
+    c: &mut Canvas,
+    h: f32,
+    stops: &[(f32, f32)],
+    color: Rgba,
+    level: f32,
+    skip: std::ops::Range<u32>,
+) {
+    const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    assert!(c.whole(), "the mask lies over a whole screen");
+    let ink = [color.r as u32, color.g as u32, color.b as u32];
+    let row_len = c.w as usize * 4;
+    for y in (0..(h.ceil() as u32).min(c.h)).filter(|y| !skip.contains(y)) {
+        let f = (y as f32 + 0.5) / h;
+        let a = ramp(stops, f) * level * 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+
+        let k: [u32; 4] = std::array::from_fn(|i| {
+            let k = (a + BAYER[y as usize % 4][i] as f32 / 16.0 - 0.5)
+                .clamp(0.0, 255.0)
+                .round() as u32;
+            k + (k >> 7)
+        });
+
+        let lit: [(u32, u32, u32); 4] = k.map(|k| {
+            (
+                (ink[0] | ink[2] << 16) * k + 0x0080_0080,
+                ink[1] * k + 0x80,
+                256 - k,
+            )
+        });
+        let start = y as usize * row_len;
+        for quad in c.data[start..start + row_len].as_chunks_mut::<16>().0 {
+            for (px, &(lit_rb, lit_g, keep)) in quad.as_chunks_mut::<4>().0.iter_mut().zip(&lit) {
+                let v = u32::from_le_bytes(*px);
+                let rb = ((lit_rb + (v & 0x00ff_00ff) * keep) >> 8) & 0x00ff_00ff;
+                let g = ((lit_g + ((v >> 8) & 0xff) * keep) >> 8) & 0xff;
+                *px = (rb | (g << 8) | (v & 0xff00_0000)).to_le_bytes();
+            }
+        }
+    }
+}
+
+fn ramp(stops: &[(f32, f32)], f: f32) -> f32 {
+    let (first, last) = (stops[0], stops[stops.len() - 1]);
+    if f <= first.0 {
+        return first.1;
+    }
+    if f >= last.0 {
+        return last.1;
+    }
+    let i = stops
+        .iter()
+        .position(|s| s.0 > f)
+        .expect("f lies inside the stops");
+    let ((p0, a0), (p1, a1)) = (stops[i - 1], stops[i]);
+    a0 + (a1 - a0) * (f - p0) / (p1 - p0)
+}
+
+pub fn back_disc(t: &Theme) -> (f32, f32, f32) {
+    let m = &t.m;
+    (
+        m.back_x + m.back_w / 2.0 + m.dp(1.55),
+        m.back_cy,
+        m.dp(21.7),
+    )
+}
+
+pub fn back_chip(t: &Theme) -> (Canvas, i32, i32) {
+    chip(t, back_disc(t))
+}
+
+fn chip(t: &Theme, (cx, cy, r): (f32, f32, f32)) -> (Canvas, i32, i32) {
+    let m = &t.m;
+    let (fill, rim) = if t.dark {
+        (Rgba::rgb(38, 38, 38), Rgba::rgb(62, 62, 62))
+    } else {
+        (Rgba::rgb(248, 248, 248), Rgba::rgb(255, 255, 255))
+    };
+    let spread = m.dp(7.0);
+    let reach = r + spread;
+    let (x0, y0) = (
+        (cx - reach).floor() as i32 - 1,
+        (cy - reach).floor() as i32 - 1,
+    );
+    let size = (reach * 2.0).ceil() as u32 + 3;
+    let mut c = Canvas::new(size, size);
+    let (cx, cy) = (cx - x0 as f32, cy - y0 as f32);
+    for py in 0..size as i32 {
+        for px in 0..size as i32 {
+            let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r;
+            if d > 0.0 && d < spread {
+                let k = 1.0 - d / spread;
+                c.blend(px, py, Rgba::rgb(0, 0, 0), 0.04 * k * k);
+            }
+        }
+    }
+    c.fill_circle(cx, cy, r, fill);
+    let rim_w = m.dp(0.8);
+    c.stroke_circle(cx, cy, r - rim_w / 2.0, rim_w, rim);
+    (c, x0, y0)
+}
+
+pub fn toast(c: &mut Canvas, t: &Theme, f: &Fonts, text: &str) {
+    let m = &t.m;
+    let px = m.sub_px;
+    let (side, line_h) = (m.dp(20.0), m.dp(44.0));
+    let lines = wrap(
+        c,
+        &f.heading,
+        text,
+        px,
+        m.w as f32 - m.margin * 2.0 - side * 2.0,
+    );
+    let widest = lines
+        .iter()
+        .map(|line| c.text_width(&f.heading, line, px))
+        .fold(0.0, f32::max);
+    let (w, h) = (
+        widest + side * 2.0,
+        line_h + m.sub_pitch * lines.len().saturating_sub(1) as f32,
+    );
+    let (x, y) = ((m.w as f32 - w) / 2.0, m.h as f32 - m.dp(120.0));
+    c.fill_round_rect(
+        x,
+        y,
+        w,
+        h,
+        line_h / 2.0,
+        Rgba::rgb(30, 30, 30).with_alpha(235),
+    );
+    for (k, line) in lines.iter().enumerate() {
+        c.text_center(
+            &f.heading,
+            line,
+            m.w as f32 / 2.0,
+            y + line_h / 2.0 + m.sub_pitch * k as f32,
+            px,
+            Rgba::rgb(255, 255, 255),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn centred(
+    c: &mut Canvas,
+    face: &Face,
+    text: &str,
+    cx: f32,
+    cy: f32,
+    px: f32,
+    pitch: f32,
+    color: Rgba,
+    max_w: f32,
+) -> f32 {
+    let lines = wrap(c, face, text, px, max_w);
+    for (k, line) in lines.iter().enumerate() {
+        c.text_center(face, line, cx, cy + pitch * k as f32, px, color);
+    }
+    pitch * lines.len().saturating_sub(1) as f32
+}
+
+pub fn search_bar(c: &mut Canvas, t: &Theme, r: Rect, level: f32) {
+    let ink = t.pal.search;
+    c.fill_round_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        r.h / 2.0,
+        ink.with_alpha((ink.a as f32 * level).round() as u8),
+    );
+}
+
+pub fn search_words(t: &Theme, f: &Fonts, bar: Rect, placeholder: &str) -> Canvas {
+    let m = &t.m;
+    let (left, top) = (bar.x.floor(), bar.y.floor());
+    let mut c = Canvas::new(
+        (bar.x + bar.w - left).ceil() as u32,
+        (bar.y + bar.h - top).ceil() as u32,
+    );
+    let (x, cy) = (bar.x - left, bar.y - top + bar.h / 2.0);
+    let (icx, icy, sw) = (x + m.dp(22.3), cy - m.dp(2.0), m.dp(1.45));
+    let ring = m.dp(6.6);
+    c.stroke_circle(icx, icy, ring, sw, t.pal.search_icon);
+    let k = ring * std::f32::consts::FRAC_1_SQRT_2;
+    c.line(
+        icx + k,
+        icy + k,
+        icx + m.dp(9.9),
+        icy + m.dp(10.0),
+        sw,
+        t.pal.search_icon,
+    );
+
+    c.text_vc(
+        &f.heading,
+        placeholder,
+        x + m.search_text_inset,
+        cy,
+        m.row_title_px,
+        t.pal.placeholder,
+        None,
+    );
+    c
+}
+
+pub struct SearchField {
+    pub field: Rect,
+
+    pub clear: Option<Rect>,
+    pub caret: Caret,
+}
+
+pub struct Caret {
+    pub art: Canvas,
+    pub x: i32,
+    pub y: i32,
+}
+
+const CARET_W_DP: f32 = 2.0;
+const CARET_RADIUS_DP: f32 = 0.35;
+
+const SEARCH_TOP_DP: f32 = 51.7;
+const CANCEL_RIGHT_DP: f32 = 14.0;
+const CANCEL_GAP_DP: f32 = 10.0;
+const CANCEL_ARM_DP: f32 = 8.0;
+const CANCEL_STROKE_DP: f32 = 1.8;
+
+pub fn search_layout(t: &Theme) -> (Rect, Rect) {
+    let m = &t.m;
+    let (top, d) = (m.dp(SEARCH_TOP_DP), m.search_h);
+    let cancel_right = m.margin.max(m.dp(CANCEL_RIGHT_DP));
+    let cancel = Rect::new(m.w as f32 - cancel_right - d, top, d, d);
+    (
+        Rect::new(m.margin, top, cancel.x - m.dp(CANCEL_GAP_DP) - m.margin, d),
+        cancel,
+    )
+}
+
+pub fn cancel_button(c: &mut Canvas, t: &Theme, r: Rect) {
+    draw_disc(c, r, t.pal.search);
+    draw_cross(c, t, r, t.pal.text);
+}
+
+const BACK_HELD_ALPHA: u8 = 156;
+const CANCEL_HELD_ALPHA: u8 = 168;
+
+pub fn back_held(c: &mut Canvas, t: &Theme) {
+    let (cx, cy, r) = back_disc(t);
+    c.fill_circle(cx, cy, r, t.pal.button_press);
+    let side = (r * 2.0).ceil() as u32 + 2;
+    let arrow = Sprite::capture(cx - r - 1.0, cy - r - 1.0, side, side, |c, dx, dy| {
+        arrow_at(c, t, dx, dy, Rgba::rgb(0, 0, 0))
+    });
+    arrow.draw(c, 0.0, 0.0, t.pal.text, BACK_HELD_ALPHA as f32 / 255.0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Terminal,
+
+    Done,
+}
+
+pub fn button_disc(t: &Theme) -> (f32, f32, f32) {
+    let (cx, cy, r) = back_disc(t);
+    (t.m.w as f32 - cx, cy, r)
+}
+
+pub fn button_rect(t: &Theme) -> Rect {
+    let b = back_rect(t);
+    Rect::new(t.m.w as f32 - b.x - b.w, b.y, b.w, b.h)
+}
+
+pub fn button_chip(t: &Theme) -> (Canvas, i32, i32) {
+    chip(t, button_disc(t))
+}
+
+pub fn button_glyph(c: &mut Canvas, t: &Theme, glyph: Glyph, color: Rgba) {
+    glyph_at(c, t, glyph, 0.0, 0.0, color);
+}
+
+fn glyph_at(c: &mut Canvas, t: &Theme, glyph: Glyph, dx: f32, dy: f32, color: Rgba) {
+    let m = &t.m;
+    let (cx, cy, _) = button_disc(t);
+    let (cx, cy, sw) = (cx + dx, cy + dy, m.back_stroke);
+    let at = |x: f32, y: f32| (cx + m.dp(x), cy + m.dp(y));
+    let mut stroke = |(x0, y0): (f32, f32), (x1, y1): (f32, f32)| c.line(x0, y0, x1, y1, sw, color);
+    match glyph {
+        Glyph::Terminal => {
+            stroke(at(-8.0, -6.0), at(-2.0, 0.0));
+            stroke(at(-2.0, 0.0), at(-8.0, 6.0));
+            stroke(at(1.0, 6.0), at(8.0, 6.0));
+        }
+        Glyph::Done => {
+            stroke(at(-8.0, 0.0), at(-2.5, 5.5));
+            stroke(at(-2.5, 5.5), at(8.0, -5.5));
+        }
+    }
+}
+
+pub fn button_held(c: &mut Canvas, t: &Theme, glyph: Glyph) {
+    let (cx, cy, r) = button_disc(t);
+    c.fill_circle(cx, cy, r, t.pal.button_press);
+    let side = (r * 2.0).ceil() as u32 + 2;
+    let art = Sprite::capture(cx - r - 1.0, cy - r - 1.0, side, side, |c, dx, dy| {
+        glyph_at(c, t, glyph, dx, dy, Rgba::rgb(0, 0, 0))
+    });
+    art.draw(c, 0.0, 0.0, t.pal.text, BACK_HELD_ALPHA as f32 / 255.0);
+}
+
+pub fn cancel_held(c: &mut Canvas, t: &Theme, r: Rect) {
+    draw_disc(c, r, over(t.pal.button_press, t.pal.search));
+    let cross = Sprite::capture(
+        r.x,
+        r.y,
+        r.w.ceil() as u32 + 1,
+        r.h.ceil() as u32 + 1,
+        |c, dx, dy| {
+            draw_cross(
+                c,
+                t,
+                Rect::new(r.x + dx, r.y + dy, r.w, r.h),
+                Rgba::rgb(0, 0, 0),
+            )
+        },
+    );
+    cross.draw(c, 0.0, 0.0, t.pal.text, CANCEL_HELD_ALPHA as f32 / 255.0);
+}
+
+pub fn search_bar_held(c: &mut Canvas, t: &Theme, r: Rect) {
+    c.fill_round_rect(r.x, r.y, r.w, r.h, r.h / 2.0, t.pal.button_press);
+}
+
+pub fn search_bar_active(c: &mut Canvas, t: &Theme, r: Rect) {
+    c.fill_round_rect(r.x, r.y, r.w, r.h, r.h / 2.0, active_tint(t));
+}
+
+fn draw_disc(c: &mut Canvas, r: Rect, color: Rgba) {
+    let (cx, cy) = r.centre();
+    c.fill_circle(cx, cy, r.w / 2.0, color);
+}
+
+fn draw_cross(c: &mut Canvas, t: &Theme, r: Rect, color: Rgba) {
+    let m = &t.m;
+    let ((cx, cy), arm, stroke) = (r.centre(), m.dp(CANCEL_ARM_DP), m.dp(CANCEL_STROKE_DP));
+    c.line(cx - arm, cy - arm, cx + arm, cy + arm, stroke, color);
+    c.line(cx - arm, cy + arm, cx + arm, cy - arm, stroke, color);
+}
+
+pub fn cancel_art(t: &Theme) -> (Sprite, Sprite) {
+    let (_, r) = search_layout(t);
+    let pad = blur_room(t);
+    let (x, y, side) = (r.x - pad, r.y - pad, (r.w + pad * 2.0).ceil() as u32);
+    let ink = Rgba::rgb(0, 0, 0);
+    let disc = Sprite::capture(x, y, side, side, |c, dx, dy| {
+        draw_disc(c, Rect::new(r.x + dx, r.y + dy, r.w, r.h), ink)
+    });
+    let cross = Sprite::capture(x, y, side, side, |c, dx, dy| {
+        draw_cross(c, t, Rect::new(r.x + dx, r.y + dy, r.w, r.h), ink)
+    });
+    (disc, cross)
+}
+
+pub fn search_capsule(c: &mut Canvas, t: &Theme, f: &Fonts, r: Rect, placeholder: &str) {
+    draw_search_field(c, t, f, r.x, r.w, r.y + r.h / 2.0, "", placeholder, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_field(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    x: f32,
+    w: f32,
+    cy: f32,
+    text: &str,
+    placeholder: &str,
+) -> SearchField {
+    let (field, clear, at) = draw_search_field(c, t, f, x, w, cy, text, placeholder, false);
+    let caret = caret_over(at, |art, dx, dy| {
+        draw_search_field(art, t, f, x - dx, w, cy - dy, text, placeholder, true);
+    });
+    SearchField {
+        field,
+        clear,
+        caret,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_search_field(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    x: f32,
+    w: f32,
+    cy: f32,
+    text: &str,
+    placeholder: &str,
+    caret: bool,
+) -> (Rect, Option<Rect>, Rect) {
+    let m = &t.m;
+    let h = m.search_h;
+    let y = cy - h / 2.0;
+    c.fill_round_rect(x, y, w, h, h / 2.0, t.pal.search);
+    let (icx, icy, sw) = (x + m.dp(22.3), cy - m.dp(2.0), m.dp(1.45));
+    let ring = m.dp(6.6);
+    c.stroke_circle(icx, icy, ring, sw, t.pal.search_icon);
+    let k = ring * std::f32::consts::FRAC_1_SQRT_2;
+    c.line(
+        icx + k,
+        icy + k,
+        icx + m.dp(9.9),
+        icy + m.dp(10.0),
+        sw,
+        t.pal.search_icon,
+    );
+    let tx = x + m.search_text_inset;
+    let clear_d = m.dp(18.0);
+    let room = w - m.search_text_inset - clear_d - m.dp(24.0);
+    let px = m.row_title_px;
+
+    let mut shown = text;
+    while c.text_width(&f.heading, shown, px) > room {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+
+    let at = cursor(t, f, tx + c.text_width(&f.heading, shown, px), cy, px);
+    if caret {
+        c.fill_round_rect(at.x, at.y, at.w, at.h, m.dp(CARET_RADIUS_DP), t.pal.accent);
+    }
+    if text.is_empty() {
+        c.text_vc(&f.heading, placeholder, tx, cy, px, t.pal.placeholder, None);
+    } else {
+        c.text_vc(&f.heading, shown, tx, cy, px, t.pal.text, None);
+    }
+    let clear = (!text.is_empty()).then(|| {
+        let (ccx, r) = (x + w - m.dp(12.0) - clear_d / 2.0, clear_d / 2.0);
+        c.fill_circle(ccx, cy, r, t.pal.search_icon);
+        let s = r * 0.42;
+        c.line(ccx - s, cy - s, ccx + s, cy + s, m.dp(1.6), t.pal.search);
+        c.line(ccx - s, cy + s, ccx + s, cy - s, m.dp(1.6), t.pal.search);
+        Rect::new(ccx - h / 2.0, y, h, h)
+    });
+    (Rect::new(x, y, w, h), clear, at)
+}
+
+fn cursor(t: &Theme, f: &Fonts, x: f32, cy: f32, px: f32) -> Rect {
+    let (ink_top, ink_bottom) = f.heading.ink(px);
+    let base = cy - (ink_top + ink_bottom) / 2.0;
+    let (top, bottom) = f.heading.line(px);
+    Rect::new(x, base + top, t.m.dp(CARET_W_DP), bottom - top)
+}
+
+pub fn caret_rect(t: &Theme, x: f32, top: f32, bottom: f32) -> Rect {
+    Rect::new(x, top, t.m.dp(CARET_W_DP), bottom - top)
+}
+
+pub fn draw_caret(c: &mut Canvas, t: &Theme, at: Rect) {
+    c.fill_round_rect(
+        at.x,
+        at.y,
+        at.w,
+        at.h,
+        t.m.dp(CARET_RADIUS_DP),
+        t.pal.accent,
+    );
+}
+
+pub fn caret_over(at: Rect, draw: impl FnOnce(&mut Canvas, f32, f32)) -> Caret {
+    let (x, y) = (at.x.floor() as i32 - 1, at.y.floor() as i32 - 1);
+    let mut art = Canvas::new(at.w.ceil() as u32 + 3, at.h.ceil() as u32 + 3);
+    draw(&mut art, x as f32, y as f32);
+    Caret { art, x, y }
+}
+
+pub fn section(c: &mut Canvas, t: &Theme, f: &Fonts, prev_bottom: f32, label: &str) -> f32 {
+    let m = &t.m;
+    let ink_top = prev_bottom + m.section_label_top;
+    c.text_top(
+        &f.label,
+        label,
+        m.margin + m.inner,
+        ink_top,
+        m.label_px,
+        t.pal.section,
+        None,
+    );
+    prev_bottom + m.section_block
+}
+
+pub fn section_first(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, label: &str) -> f32 {
+    let m = &t.m;
+    section(c, t, f, top - m.section_label_top + m.dp(2.0), label)
+}
+
+pub fn footnote(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str) -> f32 {
+    let m = &t.m;
+    let x = m.title_x + m.dp(0.9);
+    let max_w = m.w as f32 - x - m.title_x;
+    let lines = wrap(c, &f.value, text, m.sub_px, max_w);
+    let mut top = y + m.dp(10.0);
+    for line in &lines {
+        c.text_top(&f.value, line, x, top, m.sub_px, t.pal.value, None);
+        top += m.sub_pitch;
+    }
+    top
+}
+
+pub fn paragraph(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str) -> f32 {
+    let m = &t.m;
+    let x = m.title_x + m.dp(0.9);
+    let max_w = m.w as f32 - x - m.title_x;
+    let mut top = y + m.dp(12.0);
+    for (k, para) in text.split("\n\n").enumerate() {
+        if k > 0 {
+            top += m.dp(12.0);
+        }
+        let lines: Vec<String> = para
+            .lines()
+            .flat_map(|l| wrap(c, &f.body, l, m.sub_px, max_w))
+            .collect();
+        for line in &lines {
+            c.text_top(&f.body, line, x, top, m.sub_px, t.pal.info, None);
+            top += m.sub_pitch;
+        }
+    }
+    top
+}
+
+pub fn dock_bar(t: &Theme, f: &Fonts, bg: Rgba, labels: &[&str]) -> (Canvas, Vec<Rect>) {
+    let m = &t.m;
+    let (h, pad, gap) = (m.dp(48.0), m.dp(12.0), m.dp(12.0));
+    let mut c = Canvas::new(m.w, (pad + h + m.dp(KEYBOARD_BOTTOM_DP)).ceil() as u32);
+    c.clear(bg);
+    let n = labels.len() as f32;
+    let w = (m.w as f32 - m.margin * 2.0 - gap * (n - 1.0)) / n;
+    let mut rects = Vec::new();
+    for (k, label) in labels.iter().enumerate() {
+        let x = m.margin + k as f32 * (w + gap);
+        let (fill, ink) = if k + 1 == labels.len() {
+            (t.pal.accent, Rgba::rgb(255, 255, 255))
+        } else {
+            (t.pal.search, t.pal.text)
+        };
+        c.fill_round_rect(x, pad, w, h, h / 2.0, fill);
+        c.text_center_in(
+            &f.heading,
+            label,
+            x + w / 2.0,
+            pad + h / 2.0,
+            m.row_title_px,
+            ink,
+            w - h / 2.0,
+        );
+        rects.push(Rect::new(x, pad, w, h));
+    }
+    (c, rects)
+}
+
+pub fn text_field(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, text: &str) -> (f32, Caret) {
+    let at = draw_text_field(c, t, f, t.m.margin, top, text, false);
+    let caret = caret_over(at, |art, dx, dy| {
+        draw_text_field(art, t, f, t.m.margin - dx, top - dy, text, true);
+    });
+    (top + t.m.dp(56.0), caret)
+}
+
+fn draw_text_field(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    x0: f32,
+    top: f32,
+    text: &str,
+    caret: bool,
+) -> Rect {
+    let m = &t.m;
+    let (w, h) = (m.w as f32 - m.margin * 2.0, m.dp(56.0));
+    c.fill_round_rect(x0, top, w, h, m.card_radius, t.pal.card);
+    let (x, room) = (x0 + m.inner, w - m.inner * 2.0 - m.dp(4.0));
+    let px = m.row_title_px;
+    let mut shown = text;
+    while c.text_width(&f.heading, shown, px) > room {
+        let mut rest = shown.chars();
+        rest.next();
+        shown = rest.as_str();
+    }
+    let at = cursor(
+        t,
+        f,
+        x + c.text_width(&f.heading, shown, px),
+        top + h / 2.0,
+        px,
+    );
+    if caret {
+        c.fill_round_rect(at.x, at.y, at.w, at.h, m.dp(CARET_RADIUS_DP), t.pal.accent);
+    }
+    c.text_vc(&f.heading, shown, x, top + h / 2.0, px, t.pal.text, None);
+    at
+}
+
+pub fn button(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, label: &str) -> Rect {
+    let m = &t.m;
+    let w = (m.w as f32 - m.margin * 2.0).min(m.dp(420.0));
+    let (x, h) = ((m.w as f32 - w) / 2.0, m.dp(48.0));
+    c.fill_round_rect(x, top, w, h, h / 2.0, t.pal.accent);
+    c.text_center_in(
+        &f.heading,
+        label,
+        x + w / 2.0,
+        top + h / 2.0,
+        m.row_title_px,
+        Rgba::rgb(255, 255, 255),
+        w - h / 2.0,
+    );
+    Rect::new(x, top, w, h)
+}
+
+#[derive(Clone, Copy)]
+pub enum Trail<'a> {
+    None,
+    Arrow,
+    Value(&'a str),
+
+    Text(&'a str),
+    Switch(bool),
+    Check(bool),
+}
+
+#[derive(Clone, Copy)]
+pub struct Row<'a> {
+    pub icon: Option<(Rgba, Icon)>,
+    pub title: &'a str,
+    pub sub: Option<&'a str>,
+    pub trail: Trail<'a>,
+    pub tint: Option<Rgba>,
+}
+
+impl<'a> Row<'a> {
+    pub fn new(title: &'a str) -> Self {
+        Row {
+            icon: None,
+            title,
+            sub: None,
+            trail: Trail::Arrow,
+            tint: None,
+        }
+    }
+    pub fn icon(mut self, color: Rgba, icon: Icon) -> Self {
+        self.icon = Some((color, icon));
+        self
+    }
+    pub fn subtitle(mut self, sub: &'a str) -> Self {
+        self.sub = Some(sub);
+        self
+    }
+    pub fn trail(mut self, trail: Trail<'a>) -> Self {
+        self.trail = trail;
+        self
+    }
+    pub fn tint(mut self, color: Rgba) -> Self {
+        self.tint = Some(color);
+        self
+    }
+}
+
+struct Layout {
+    text_x: f32,
+    text_max: f32,
+
+    title_lines: Vec<String>,
+
+    value_lines: Vec<String>,
+    value_w: f32,
+    value_max: Option<f32>,
+    sub_lines: Vec<String>,
+    h: f32,
+}
+
+impl Layout {
+    fn draw_value(&self, c: &mut Canvas, t: &Theme, f: &Fonts, right: f32, cy: f32, color: Rgba) {
+        let m = &t.m;
+        let first = cy - (self.value_lines.len() as f32 - 1.0) * m.sub_pitch / 2.0;
+        for (k, line) in self.value_lines.iter().enumerate() {
+            let w = c.text_width(&f.value, line, m.sub_px).min(self.value_w);
+            c.text_vc(
+                &f.value,
+                line,
+                right - w,
+                first + m.sub_pitch * k as f32,
+                m.sub_px,
+                color,
+                self.value_max,
+            );
+        }
+    }
+
+    fn block(&self, t: &Theme, f: &Fonts) -> f32 {
+        let m = &t.m;
+        let (tt, tb) = f.heading.ink(m.row_title_px);
+        let title = (tb - tt) + (self.title_lines.len() as f32 - 1.0) * title_pitch(t);
+        if self.sub_lines.is_empty() {
+            return title;
+        }
+        let (st, sb) = f.body.ink(m.sub_px);
+        title + m.sub_gap + (self.sub_lines.len() as f32 - 1.0) * m.sub_pitch + (sb - st)
+    }
+}
+
+fn title_pitch(t: &Theme) -> f32 {
+    t.m.row_title_px * t.m.sub_pitch / t.m.sub_px
+}
+
+fn fitted(c: &Canvas, face: &Face, text: &str, px: f32, max_w: f32) -> Vec<String> {
+    let fits = |text: &str| c.text_width(face, text, px) <= max_w;
+    if fits(text) || !text.split(|ch: char| !in_word(ch)).all(fits) {
+        return vec![text.to_string()];
+    }
+    wrap(c, face, text, px, max_w)
+}
+
+fn layout(c: &Canvas, t: &Theme, f: &Fonts, r: &Row) -> Layout {
+    let m = &t.m;
+    let card_w = m.w as f32 - m.margin * 2.0;
+    let text_x = match r.icon {
+        Some(_) => m.inner + m.icon + m.icon_gap,
+        None => m.inner,
+    };
+
+    let end = match r.trail {
+        Trail::None => m.inner,
+        Trail::Arrow => m.chevron_inset + m.chevron_w + m.value_gap,
+        Trail::Value(_) => m.chevron_inset + m.chevron_w + m.value_gap * 2.0,
+        Trail::Text(_) => m.inner + m.value_gap,
+        Trail::Switch(_) => m.inner + m.switch_w + m.value_gap,
+        Trail::Check(_) => m.inner + m.dp(24.0) + m.value_gap,
+    };
+    let width = |text: &str| c.text_width(&f.heading, text, m.row_title_px);
+    let title_w = width(r.title);
+
+    let (value_lines, value_w, value_max) = match r.trail {
+        Trail::Value(s) | Trail::Text(s) => {
+            let room = card_w - text_x - end;
+            let word = r
+                .title
+                .split(|ch: char| !in_word(ch))
+                .map(width)
+                .fold(0.0, f32::max);
+            let narrowest = title_w.min(word.max(room / 3.0));
+            let has = (room - narrowest).max(room / 2.0);
+            let lines = fitted(c, &f.value, s, m.sub_px, has);
+            let widest = lines
+                .iter()
+                .map(|line| c.text_width(&f.value, line, m.sub_px))
+                .fold(0.0, f32::max);
+            if widest > has {
+                (lines, has, Some(has))
+            } else {
+                (lines, widest, None)
+            }
+        }
+        _ => (Vec::new(), 0.0, None),
+    };
+    let text_max = card_w - text_x - (end + value_w);
+    let title_lines = fitted(c, &f.heading, r.title, m.row_title_px, text_max);
+    let sub_lines = r
+        .sub
+        .map(|s| wrap(c, &f.body, s, m.sub_px, text_max))
+        .unwrap_or_default();
+    let mut lay = Layout {
+        text_x,
+        text_max,
+        title_lines,
+        value_lines,
+        value_w,
+        value_max,
+        sub_lines,
+        h: 0.0,
+    };
+    lay.h = if lay.title_lines.len() == 1 && lay.sub_lines.is_empty() {
+        m.row_h
+    } else {
+        (lay.block(t, f) + m.row_pad_v * 2.0).max(m.row_h)
+    };
+    if lay.value_lines.len() > 1 {
+        let (vt, vb) = f.value.ink(m.sub_px);
+        let value = (vb - vt) + (lay.value_lines.len() as f32 - 1.0) * m.sub_pitch;
+        lay.h = lay.h.max(value + m.row_pad_v * 2.0);
+    }
+    lay
+}
+
+fn draw_row(c: &mut Canvas, t: &Theme, f: &Fonts, r: &Row, lay: &Layout, top: f32, tone: &Tone) {
+    let m = &t.m;
+    let card_x = m.margin;
+    let right = m.w as f32 - m.margin;
+    let cy = top + lay.h / 2.0;
+    if let Some((color, icon)) = r.icon {
+        icons::tile(c, t, card_x + m.inner, cy - m.icon / 2.0, color, icon);
+    }
+    let tx = card_x + lay.text_x;
+    let color = r.tint.unwrap_or(tone.text);
+    let title_max = Some(lay.text_max);
+    let (tt, tb) = f.heading.ink(m.row_title_px);
+    if lay.title_lines.len() == 1 && lay.sub_lines.is_empty() {
+        c.text_vc(
+            &f.heading,
+            r.title,
+            tx,
+            cy,
+            m.row_title_px,
+            color,
+            title_max,
+        );
+        cy
+    } else {
+        let ink_top = cy - lay.block(t, f) / 2.0;
+        let pitch = title_pitch(t);
+        let mut line_top = ink_top;
+
+        let line_max = title_max.filter(|_| lay.title_lines.len() == 1);
+        for line in &lay.title_lines {
+            c.text_top(
+                &f.heading,
+                line,
+                tx,
+                line_top,
+                m.row_title_px,
+                color,
+                line_max,
+            );
+            line_top += pitch;
+        }
+        let mut st_top = line_top - pitch + (tb - tt) + m.sub_gap;
+        for line in &lay.sub_lines {
+            c.text_top(&f.body, line, tx, st_top, m.sub_px, tone.sub, None);
+            st_top += m.sub_pitch;
+        }
+        ink_top + (tb - tt) / 2.0
+    };
+    match r.trail {
+        Trail::None => {}
+        Trail::Arrow => chevron(c, t, right - m.chevron_inset, cy, tone.chevron),
+        Trail::Value(_) => {
+            let chev_left = right - m.chevron_inset - m.chevron_w;
+            chevron(c, t, right - m.chevron_inset, cy, tone.chevron);
+            lay.draw_value(c, t, f, chev_left - m.value_gap, cy, tone.value);
+        }
+        Trail::Text(_) => lay.draw_value(c, t, f, right - m.inner, cy, tone.value),
+        Trail::Switch(on) => switch(c, t, right - m.inner, cy, on),
+        Trail::Check(on) => check_circle(c, t, right - m.inner - m.dp(12.0), cy, on),
+    }
+}
+
+fn active_tint(t: &Theme) -> Rgba {
+    t.pal.accent.with_alpha(if t.dark { 52 } else { 28 })
+}
+
+fn draw_active_pill(c: &mut Canvas, t: &Theme, card_x: f32, row_y: f32, card_w: f32, row_h: f32) {
+    let m = &t.m;
+    let r = (m.card_radius - m.dp(4.0)).max(0.0);
+    c.fill_round_rect(
+        card_x + m.dp(4.0),
+        row_y + m.dp(3.0),
+        card_w - m.dp(8.0),
+        row_h - m.dp(6.0),
+        r,
+        active_tint(t),
+    );
+}
+
+pub fn list(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, rows: &[Row]) -> Block {
+    list_toned(c, t, f, top, rows, &Tone::page(t))
+}
+
+pub fn list_active(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    rows: &[Row],
+    active: Option<usize>,
+) -> Block {
+    list_toned_active(c, t, f, top, rows, &Tone::page(t), active)
+}
+
+pub fn list_toned(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    rows: &[Row],
+    tone: &Tone,
+) -> Block {
+    list_toned_active(c, t, f, top, rows, tone, None)
+}
+
+fn list_toned_active(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    rows: &[Row],
+    tone: &Tone,
+    active: Option<usize>,
+) -> Block {
+    let m = &t.m;
+    let lays: Vec<Layout> = rows.iter().map(|r| layout(c, t, f, r)).collect();
+    let h: f32 = lays.iter().map(|l| l.h).sum();
+    let w = m.w as f32 - m.margin * 2.0;
+    c.fill_round_rect(m.margin, top, w, h, m.card_radius, tone.card);
+    let mut y = top;
+    let mut rects = Vec::new();
+    for (idx, (r, l)) in rows.iter().zip(&lays).enumerate() {
+        let mut row = *r;
+        if active == Some(idx) {
+            draw_active_pill(c, t, m.margin, y, w, l.h);
+            if row.tint.is_none() {
+                row.tint = Some(t.pal.accent);
+            }
+        }
+        draw_row(c, t, f, &row, l, y, tone);
+        rects.push(Rect::new(m.margin, y, w, l.h));
+        y += l.h;
+    }
+    Block {
+        bottom: top + h,
+        rows: rects,
+    }
+}
+
+pub fn device_card(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    title: &str,
+    sub: &str,
+    rows: &[Row],
+) -> Block {
+    device_card_active(c, t, f, top, title, sub, rows, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn device_card_active(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    title: &str,
+    sub: &str,
+    rows: &[Row],
+    active: Option<usize>,
+) -> Block {
+    let m = &t.m;
+    let lays: Vec<Layout> = rows.iter().map(|r| layout(c, t, f, r)).collect();
+    let h = m.account_row_h + lays.iter().map(|l| l.h).sum::<f32>();
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let card_w = right - card_x;
+    c.fill_round_rect(card_x, top, card_w, h, m.card_radius, t.pal.card);
+
+    if active == Some(0) {
+        draw_active_pill(c, t, card_x, top, card_w, m.account_row_h);
+    }
+
+    let cy = top + m.account_row_h / 2.0;
+    let av = m.avatar;
+    let acx = card_x + m.avatar_inset + av / 2.0;
+    c.fill_circle(acx, cy, av / 2.0, t.pal.avatar);
+    icons::glyph(c, Icon::Phone, acx, cy, av * 0.86, t.pal.avatar_glyph);
+
+    let tx = card_x + m.inner + m.icon + m.icon_gap;
+    let (tt, tb) = f.heading.ink(m.account_title_px);
+    let (st, sb) = f.body.ink(m.sub_px);
+    let block = (tb - tt) + m.sub_gap + (sb - st);
+    let ink_top = cy - block / 2.0;
+    let header_ink = if active == Some(0) {
+        t.pal.accent
+    } else {
+        t.pal.text
+    };
+    c.text_top(
+        &f.heading,
+        title,
+        tx,
+        ink_top,
+        m.account_title_px,
+        header_ink,
+        None,
+    );
+    c.text_top(
+        &f.body,
+        sub,
+        tx,
+        ink_top + (tb - tt) + m.sub_gap,
+        m.sub_px,
+        t.pal.subtitle,
+        None,
+    );
+    chevron(c, t, right - m.chevron_inset, cy, t.pal.chevron);
+
+    let tone = Tone::page(t);
+    let mut rects = vec![Rect::new(card_x, top, card_w, m.account_row_h)];
+    let mut y = top + m.account_row_h;
+    for (idx, (r, l)) in rows.iter().zip(&lays).enumerate() {
+        let mut row = *r;
+        if active == Some(idx + 1) {
+            draw_active_pill(c, t, card_x, y, card_w, l.h);
+            if row.tint.is_none() {
+                row.tint = Some(t.pal.accent);
+            }
+        }
+        draw_row(c, t, f, &row, l, y, &tone);
+        rects.push(Rect::new(card_x, y, card_w, l.h));
+        y += l.h;
+    }
+    Block {
+        bottom: top + h,
+        rows: rects,
+    }
+}
+
+pub fn switch(c: &mut Canvas, t: &Theme, right: f32, cy: f32, on: bool) {
+    let m = &t.m;
+    let (w, h, k) = (m.switch_w, m.switch_h, m.knob);
+    let x = right - w;
+    c.fill_round_rect(
+        x,
+        cy - h / 2.0,
+        w,
+        h,
+        h / 2.0,
+        if on { t.pal.accent } else { t.pal.switch_off },
+    );
+    let kx = if on { right - h / 2.0 } else { x + h / 2.0 };
+    c.fill_circle(kx, cy, k / 2.0, Rgba::rgb(255, 255, 255));
+}
+
+pub fn slider(c: &mut Canvas, t: &Theme, x: f32, top: f32, w: f32, value: f32) {
+    let m = &t.m;
+    let h = m.slider_h;
+    let travel = (w - h).max(0.0);
+    c.fill_round_rect(x, top, w, h, h / 2.0, t.pal.track);
+    let fw = w - travel * (1.0 - value.clamp(0.0, 1.0));
+    c.fill_round_rect(x, top, fw, h, h / 2.0, t.pal.accent);
+    c.fill_circle(
+        x + fw - h / 2.0,
+        top + h / 2.0,
+        m.slider_knob / 2.0,
+        Rgba::rgb(255, 255, 255),
+    );
+}
+
+pub struct SliderBlock {
+    pub bottom: f32,
+    pub track: Rect,
+    pub below: Option<Rect>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Caption {
+    Sun,
+
+    Vibrate,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn slider_card(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    caption: Caption,
+    label: &str,
+    value: f32,
+    below: Option<Row>,
+) -> SliderBlock {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let below_lay = below.as_ref().map(|r| layout(c, t, f, r));
+    let slider_top = top + m.dp(55.0);
+    let slider_bottom = slider_top + m.slider_h;
+    let below_gap = m.dp(16.3);
+    let h = match &below_lay {
+        Some(l) => slider_bottom - top + below_gap + l.h,
+        None => slider_bottom - top + m.dp(18.0),
+    };
+    c.fill_round_rect(card_x, top, right - card_x, h, m.card_radius, t.pal.card);
+
+    let lcy = top + m.dp(31.2);
+    let scx = card_x + m.dp(28.0);
+    match caption {
+        Caption::Sun => {
+            c.fill_circle(scx, lcy, m.dp(5.7), t.pal.mono_icon);
+            for k in 0..8 {
+                let a = k as f32 * FRAC_PI_4;
+                let (ux, uy) = (a.cos(), a.sin());
+                c.line(
+                    scx + ux * m.dp(8.3),
+                    lcy + uy * m.dp(8.3),
+                    scx + ux * m.dp(8.9),
+                    lcy + uy * m.dp(8.9),
+                    m.dp(2.0),
+                    t.pal.mono_icon,
+                );
+            }
+        }
+        Caption::Vibrate => {
+            c.stroke_round_rect(
+                scx - m.dp(4.3),
+                lcy - m.dp(7.7),
+                m.dp(8.6),
+                m.dp(15.4),
+                m.dp(2.2),
+                m.dp(2.0),
+                t.pal.mono_icon,
+            );
+            for side in [-1.0f32, 1.0] {
+                let x = scx + side * m.dp(8.0);
+                let (out, step) = (side * m.dp(1.7), m.dp(3.2));
+                let ys = [
+                    lcy - step * 1.5,
+                    lcy - step * 0.5,
+                    lcy + step * 0.5,
+                    lcy + step * 1.5,
+                ];
+                for (k, pair) in ys.windows(2).enumerate() {
+                    let (a, b) = if k % 2 == 0 { (0.0, out) } else { (out, 0.0) };
+                    c.line(x + a, pair[0], x + b, pair[1], m.dp(1.8), t.pal.mono_icon);
+                }
+            }
+        }
+    }
+
+    c.text_vc(
+        &f.heading,
+        label,
+        card_x + m.dp(53.7),
+        lcy,
+        m.account_title_px,
+        t.pal.info,
+        None,
+    );
+    let track = Rect::new(
+        card_x + m.inner,
+        slider_top,
+        right - card_x - m.inner * 2.0,
+        m.slider_h,
+    );
+    slider(c, t, track.x, track.y, track.w, value);
+    let mut below_rect = None;
+    if let (Some(r), Some(l)) = (below, below_lay) {
+        let y = slider_bottom + below_gap;
+        draw_row(c, t, f, &r, &l, y, &Tone::page(t));
+        below_rect = Some(Rect::new(card_x, y, right - card_x, l.h));
+    }
+    SliderBlock {
+        bottom: top + h,
+        track,
+        below: below_rect,
+    }
+}
+
+pub fn confirm(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    label: &str,
+    danger: bool,
+    progress: f32,
+) -> Rect {
+    let m = &t.m;
+    let accent = if danger { t.pal.danger } else { t.pal.accent };
+    let w = (m.w as f32 - m.margin * 2.0).min(m.dp(420.0));
+    let (x, h) = ((m.w as f32 - w) / 2.0, m.dp(56.0));
+    c.fill_round_rect(
+        x,
+        top,
+        w,
+        h,
+        h / 2.0,
+        if danger {
+            t.pal.danger_soft
+        } else {
+            t.pal.badge
+        },
+    );
+
+    c.text_center_in(
+        &f.heading,
+        label,
+        x + w / 2.0 + h / 4.0,
+        top + h / 2.0,
+        m.row_title_px,
+        accent,
+        w - h * 2.0,
+    );
+    let k = h - m.dp(8.0);
+    let kcx = x + h / 2.0 + (w - h) * progress.clamp(0.0, 1.0);
+    let kcy = top + h / 2.0;
+    if progress > 0.0 {
+        c.fill_round_rect(x, top, kcx + h / 2.0 - x, h, h / 2.0, accent.with_alpha(60));
+    }
+    c.fill_circle(kcx, kcy, k / 2.0, accent);
+    let s = k * 0.3;
+    c.line(
+        kcx - s * 0.5,
+        kcy,
+        kcx + s * 0.5,
+        kcy,
+        m.stroke,
+        Rgba::rgb(255, 255, 255),
+    );
+    c.line(
+        kcx + s * 0.5,
+        kcy,
+        kcx + s * 0.05,
+        kcy - s * 0.45,
+        m.stroke,
+        Rgba::rgb(255, 255, 255),
+    );
+    c.line(
+        kcx + s * 0.5,
+        kcy,
+        kcx + s * 0.05,
+        kcy + s * 0.45,
+        m.stroke,
+        Rgba::rgb(255, 255, 255),
+    );
+    Rect::new(x, top, w, h)
+}
+
+pub fn progress_bar(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, value: f32) {
+    let m = &t.m;
+    let h = m.dp(6.0);
+    c.fill_round_rect(x, y, w, h, h / 2.0, t.pal.track);
+    c.fill_round_rect(
+        x,
+        y,
+        (w * value.clamp(0.0, 1.0)).max(h),
+        h,
+        h / 2.0,
+        t.pal.accent,
+    );
+}
+
+pub fn progress_card(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    title: &str,
+    detail: &str,
+    done: Option<f32>,
+) -> f32 {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let x = card_x + m.inner;
+    let width = right - m.inner - x;
+    let (ink_top, _) = f.heading.ink(m.row_title_px);
+    let title_base = top + m.dp(23.5) - ink_top;
+    let detail_base = title_base + m.dp(20.2);
+    let bar_top = detail_base + m.dp(18.0);
+    let bottom = match done {
+        Some(_) => bar_top + m.dp(6.0) + m.dp(22.0),
+        None => detail_base + m.dp(24.0),
+    };
+    c.fill_round_rect(
+        card_x,
+        top,
+        right - card_x,
+        bottom - top,
+        m.card_radius,
+        t.pal.card,
+    );
+    c.text(
+        &f.heading,
+        title,
+        x,
+        title_base,
+        m.row_title_px,
+        t.pal.text,
+        Some(width),
+    );
+    c.text(
+        &f.body,
+        detail,
+        x,
+        detail_base,
+        m.sub_px,
+        t.pal.subtitle,
+        Some(width),
+    );
+    if let Some(v) = done {
+        progress_bar(c, t, x, bar_top, width, v);
+    }
+    bottom
+}
+
+pub const PATTERN_REACH_DP: f32 = 32.0;
+
+pub fn pattern_dots(cx: f32, cy: f32, span: f32) -> [(f32, f32); 9] {
+    let step = span / 2.0;
+    std::array::from_fn(|i| {
+        (
+            cx - step + (i % 3) as f32 * step,
+            cy - step + (i / 3) as f32 * step,
+        )
+    })
+}
+
+pub fn pattern_lock(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, span: f32, path: &[usize]) {
+    let m = &t.m;
+    let dots = pattern_dots(cx, cy, span);
+    let pos = |idx: usize| dots[idx];
+    for w in path.windows(2) {
+        let (ax, ay) = pos(w[0]);
+        let (bx, by) = pos(w[1]);
+        c.line(ax, ay, bx, by, m.dp(3.0), t.pal.accent.with_alpha(200));
+    }
+    for i in 0..9 {
+        let (px, py) = pos(i);
+        if path.contains(&i) {
+            c.fill_circle(px, py, m.dp(14.0), t.pal.accent.with_alpha(60));
+            c.fill_circle(px, py, m.dp(6.0), t.pal.accent);
+        } else {
+            c.fill_circle(px, py, m.dp(5.0), t.pal.value);
+        }
+    }
+}
+
+const PAD_KEY_DP: f32 = 76.0;
+
+const PAD_WORD_INSET_DP: f32 = 6.0;
+const PAD_GAP_X_DP: f32 = 30.0;
+const PAD_GAP_Y_DP: f32 = 18.0;
+const PAD_TOP_DP: f32 = 10.0;
+
+const PAD_BOTTOM_DP: f32 = 26.0;
+
+const PAD_KEYS: [Cap; 12] = [
+    Cap::Char('1'),
+    Cap::Char('2'),
+    Cap::Char('3'),
+    Cap::Char('4'),
+    Cap::Char('5'),
+    Cap::Char('6'),
+    Cap::Char('7'),
+    Cap::Char('8'),
+    Cap::Char('9'),
+    Cap::Backspace,
+    Cap::Char('0'),
+    Cap::Enter,
+];
+
+pub fn keypad_height(t: &Theme) -> f32 {
+    t.m.dp(PAD_TOP_DP + 4.0 * PAD_KEY_DP + 3.0 * PAD_GAP_Y_DP + PAD_BOTTOM_DP)
+}
+
+pub fn keypad(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    l: Lang,
+    top: f32,
+    pressed: Option<Cap>,
+) -> Vec<(Rect, Cap)> {
+    let m = &t.m;
+    let (size, gx, gy) = (m.dp(PAD_KEY_DP), m.dp(PAD_GAP_X_DP), m.dp(PAD_GAP_Y_DP));
+    let left = (m.w as f32 - (3.0 * size + 2.0 * gx)) / 2.0;
+    let mut keys = Vec::with_capacity(PAD_KEYS.len());
+    for (i, &cap) in PAD_KEYS.iter().enumerate() {
+        let (row, col) = (i / 3, i % 3);
+        let r = Rect::new(
+            left + col as f32 * (size + gx),
+            top + m.dp(PAD_TOP_DP) + row as f32 * (size + gy),
+            size,
+            size,
+        );
+        keys.push((r, cap));
+    }
+    for &(r, cap) in &keys {
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+
+        let bare = matches!(cap, Cap::Backspace | Cap::Enter);
+        let base = match cap {
+            Cap::Enter => t.pal.accent,
+            _ if bare => t.pal.bg,
+            _ => t.pal.card,
+        };
+        let fill = if pressed == Some(cap) {
+            mix(base, t.pal.text, 0.16)
+        } else {
+            base
+        };
+        if !bare || cap == Cap::Enter {
+            c.fill_circle(cx, cy, r.w / 2.0, fill);
+        }
+        match cap {
+            Cap::Char(ch) => {
+                c.text_center(&f.heading, &ch.to_string(), cx, cy, m.dp(34.0), t.pal.text)
+            }
+            Cap::Backspace => c.text_center_in(
+                &f.body,
+                l.pick(texts::keyboard::DELETE),
+                cx,
+                cy,
+                m.row_title_px,
+                t.pal.accent,
+                r.w,
+            ),
+            _ => {
+                let room = r.w - m.dp(PAD_WORD_INSET_DP) * 2.0;
+                c.text_center_in(
+                    &f.heading,
+                    l.pick(texts::keyboard::CONFIRM),
+                    cx,
+                    cy,
+                    m.row_title_px,
+                    Rgba::rgb(255, 255, 255),
+                    room,
+                );
+            }
+        }
+    }
+    keys
+}
+
+pub fn code_dots(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, typed: usize) {
+    let m = &t.m;
+    let pitch = m.dp(26.0);
+    let left = cx - (typed.saturating_sub(1) as f32) * pitch / 2.0;
+    for i in 0..typed {
+        c.fill_circle(left + i as f32 * pitch, cy, m.dp(7.0), t.pal.accent);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Outline {
+    Phone,
+    Battery,
+    Chip,
+    Memory,
+    Resolution,
+    Screen,
+    Storage,
+    Tag,
+}
+
+pub fn outline(c: &mut Canvas, t: &Theme, icon: Outline, cx: f32, cy: f32) {
+    outline_in(c, t, icon, cx, cy, t.pal.outline);
+}
+
+pub fn outline_in(c: &mut Canvas, t: &Theme, icon: Outline, cx: f32, cy: f32, col: Rgba) {
+    let m = &t.m;
+    let d = |v: f32| m.dp(v);
+    let sw = d(1.7);
+
+    let boxed = |c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32| {
+        c.stroke_round_rect(
+            cx + d(x) + sw / 2.0,
+            cy + d(y) + sw / 2.0,
+            d(w) - sw,
+            d(h) - sw,
+            d(r) - sw / 2.0,
+            sw,
+            col,
+        );
+    };
+    let seg = |c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32| {
+        c.line(cx + d(x0), cy + d(y0), cx + d(x1), cy + d(y1), sw, col)
+    };
+    let ring = |c: &mut Canvas, pts: &[(f32, f32)]| {
+        for (i, &(x0, y0)) in pts.iter().enumerate() {
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            seg(c, x0, y0, x1, y1);
+        }
+    };
+    match icon {
+        Outline::Phone => {
+            boxed(c, -7.7, -10.0, 15.4, 20.0, 3.4);
+            seg(c, -3.1, 5.9, 3.1, 5.9);
+        }
+        Outline::Battery => {
+            boxed(c, -10.9, -7.15, 19.0, 14.3, 3.4);
+            c.fill_round_rect(cx + d(9.2), cy - d(2.85), d(1.7), d(5.7), d(0.85), col);
+        }
+        Outline::Chip => {
+            boxed(c, -7.0, -7.0, 14.0, 14.0, 3.0);
+            for k in [-2.6f32, 2.6] {
+                seg(c, k, -9.6, k, -7.4);
+                seg(c, k, 7.4, k, 9.6);
+                seg(c, -9.6, k, -7.4, k);
+                seg(c, 7.4, k, 9.6, k);
+            }
+        }
+        Outline::Memory => {
+            boxed(c, -8.0, -8.0, 16.0, 16.0, 4.0);
+            for k in [-3.4f32, 0.0, 3.4] {
+                seg(c, k, -10.3, k, -8.2);
+                seg(c, k, 8.2, k, 10.3);
+            }
+        }
+        Outline::Resolution => {
+            boxed(c, -9.5, -9.5, 19.0, 19.0, 4.5);
+            for k in 0..4 {
+                let s = -4.4 + k as f32 * 2.95;
+                seg(c, s, s, s + 0.9, s + 0.9);
+            }
+        }
+        Outline::Screen => {
+            boxed(c, -9.5, -9.5, 19.0, 19.0, 4.5);
+            seg(c, -4.6, -1.4, -4.6, -4.6);
+            seg(c, -4.6, -4.6, -1.4, -4.6);
+            seg(c, 4.6, 1.4, 4.6, 4.6);
+            seg(c, 4.6, 4.6, 1.4, 4.6);
+        }
+        Outline::Storage => {
+            ring(
+                c,
+                &[
+                    (-2.6, -8.65),
+                    (5.95, -8.65),
+                    (5.95, 8.65),
+                    (-5.95, 8.65),
+                    (-5.95, -5.3),
+                ],
+            );
+            for x in [-0.6f32, 1.6, 3.8] {
+                seg(c, x, -5.6, x, -3.4);
+            }
+        }
+        Outline::Tag => {
+            ring(
+                c,
+                &[
+                    (-8.6, 0.0),
+                    (-4.3, -5.95),
+                    (8.65, -5.95),
+                    (8.65, 5.95),
+                    (-4.3, 5.95),
+                ],
+            );
+            c.fill_circle(cx - d(3.3), cy, d(1.6), col);
+        }
+    }
+}
+
+pub fn wordmark(t: &Theme, f: &Fonts, text: &str, cap_top: f32, px: f32) -> Sprite {
+    let face = &f.display;
+    let w = Canvas::new(0, 0).text_width(face, text, px);
+    let x = (t.m.w as f32 - w) / 2.0;
+    let pad = t.m.dp(4.0);
+    let (left, top) = (x - pad, cap_top - px * 0.4);
+    Sprite::capture(
+        left,
+        top,
+        (w + pad * 2.0).ceil() as u32,
+        (px * 1.6).ceil() as u32,
+        |c, dx, dy| {
+            c.text(
+                face,
+                text,
+                x + dx,
+                cap_top + face.cap(px) + dy,
+                px,
+                Rgba::rgb(0, 0, 0),
+                None,
+            );
+        },
+    )
+}
+
+pub fn version_line(t: &Theme, f: &Fonts, text: &str) -> Sprite {
+    hero_line(t, f, text, 0.0)
+}
+
+const AUTHOR_BELOW_DP: f32 = 19.0;
+
+pub fn author_line(t: &Theme, f: &Fonts, text: &str) -> Sprite {
+    hero_line(t, f, text, t.m.dp(AUTHOR_BELOW_DP))
+}
+
+fn hero_line(t: &Theme, f: &Fonts, text: &str, below: f32) -> Sprite {
+    let m = &t.m;
+    let px = m.dp(13.3);
+    let w = Canvas::new(0, 0).text_width(&f.body, text, px);
+    let base = m.dp(296.3) + f.body.cap(px) + below;
+    let (left, top) = ((m.w as f32 - w) / 2.0 - m.dp(2.0), base - px * 1.2);
+    Sprite::capture(
+        left,
+        top,
+        (w + m.dp(4.0)).ceil() as u32,
+        (px * 1.6).ceil() as u32,
+        |c, dx, dy| {
+            c.text(
+                &f.body,
+                text,
+                (m.w as f32 - w) / 2.0 + dx,
+                base + dy,
+                px,
+                Rgba::rgb(0, 0, 0),
+                None,
+            );
+        },
+    )
+}
+
+pub struct Fact<'a> {
+    pub title: &'a str,
+    pub value: String,
+    pub link: bool,
+}
+
+pub fn facts(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, rows: &[Fact], tone: &Tone) -> Block {
+    let m = &t.m;
+    let row_h = m.dp(51.0);
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let h = row_h * rows.len() as f32;
+    c.fill_round_rect(card_x, top, right - card_x, h, m.card_radius, tone.card);
+    let mut rects = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        rects.push(Rect::new(
+            card_x,
+            top + row_h * i as f32,
+            right - card_x,
+            row_h,
+        ));
+        let cy = top + row_h * (i as f32 + 0.5);
+        let tx = card_x + m.inner;
+        let tw = c.text_vc(&f.heading, r.title, tx, cy, m.row_title_px, tone.text, None);
+        let value_right = if r.link {
+            chevron(c, t, right - m.chevron_inset, cy, tone.chevron);
+            right - m.chevron_inset - m.chevron_w - m.value_gap
+        } else {
+            right - m.inner
+        };
+        let room = value_right - (tx + tw + m.dp(16.0));
+        let w = c.text_width(&f.value, &r.value, m.sub_px).min(room);
+        c.text_vc(
+            &f.value,
+            &r.value,
+            value_right - w,
+            cy,
+            m.sub_px,
+            tone.value,
+            Some(room),
+        );
+    }
+    Block {
+        bottom: top + h,
+        rows: rects,
+    }
+}
+
+pub fn spec_card(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    top: f32,
+    title: &str,
+    items: &[(&str, String)],
+    tone: &Tone,
+) -> f32 {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let x = card_x + m.inner;
+    let room = right - m.inner - x;
+    let title_px = m.dp(24.0);
+    let lines: Vec<String> = title
+        .split('\n')
+        .flat_map(|l| wrap(c, &f.heading, l, title_px, room))
+        .collect();
+    let first_title = top + m.dp(23.0) + f.heading.cap(title_px);
+    let title_pitch = m.dp(33.0);
+    let first = first_title + title_pitch * lines.len().saturating_sub(1) as f32 + m.dp(39.4);
+    let (pitch, drop) = (m.dp(45.7), m.dp(15.5));
+    let last_caption = first + pitch * items.len().saturating_sub(1) as f32 + drop;
+    let bottom = last_caption + m.dp(19.7);
+    c.fill_round_rect(
+        card_x,
+        top,
+        right - card_x,
+        bottom - top,
+        m.card_radius,
+        tone.card,
+    );
+    for (k, line) in lines.iter().enumerate() {
+        c.text(
+            &f.heading,
+            line,
+            x,
+            first_title + title_pitch * k as f32,
+            title_px,
+            tone.text,
+            Some(room),
+        );
+    }
+    for (i, (caption, value)) in items.iter().enumerate() {
+        let base = first + pitch * i as f32;
+        c.text(
+            &f.heading,
+            value,
+            x,
+            base,
+            m.dp(14.1),
+            tone.text,
+            Some(room),
+        );
+        c.text(
+            &f.body,
+            caption,
+            x,
+            base + drop,
+            m.dp(11.0),
+            tone.caption,
+            None,
+        );
+    }
+    bottom
+}
+
+pub struct Spec<'a> {
+    pub icon: Outline,
+    pub label: &'a str,
+    pub value: String,
+}
+
+pub fn spec_grid(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, items: &[Spec]) -> f32 {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let cols = [card_x + m.inner, card_x + (right - card_x) * 0.507];
+    let widths = [cols[1] - cols[0] - m.inner, right - m.inner - cols[1]];
+    let (value_px, pitch) = (m.dp(16.0), m.dp(21.5));
+    let (to_label, to_value) = (m.dp(30.8), m.dp(23.0));
+
+    let cells: Vec<(Vec<String>, Vec<String>)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let width = widths[i % 2];
+            let value = s
+                .value
+                .split('\n')
+                .flat_map(|l| wrap(c, &f.heading, l, value_px, width))
+                .collect();
+            (fitted(c, &f.body, s.label, m.sub_px, width), value)
+        })
+        .collect();
+
+    let depth = |(label, value): &(Vec<String>, Vec<String>)| {
+        m.sub_pitch * (label.len() - 1) as f32
+            + to_value
+            + pitch * value.len().saturating_sub(1) as f32
+    };
+    let mut centres = Vec::new();
+    let mut cy = top + m.dp(38.2);
+    let mut last = cy;
+    for pair in cells.chunks(2) {
+        centres.push(cy);
+        last = cy + to_label + pair.iter().map(depth).fold(to_value, f32::max);
+        cy = last + m.dp(28.3);
+    }
+    let bottom = last + m.dp(19.7);
+    c.fill_round_rect(
+        card_x,
+        top,
+        right - card_x,
+        bottom - top,
+        m.card_radius,
+        t.pal.card,
+    );
+    for (i, (s, (label, value))) in items.iter().zip(&cells).enumerate() {
+        let (x, icy) = (cols[i % 2], centres[i / 2]);
+        outline(c, t, s.icon, x + m.dp(11.5), icy);
+        let label_base = icy + to_label;
+        for (k, l) in label.iter().enumerate() {
+            c.text(
+                &f.body,
+                l,
+                x,
+                label_base + m.sub_pitch * k as f32,
+                m.sub_px,
+                t.pal.subtitle,
+                Some(widths[i % 2]),
+            );
+        }
+        let value_base = label_base + m.sub_pitch * (label.len() - 1) as f32 + to_value;
+        for (k, l) in value.iter().enumerate() {
+            c.text(
+                &f.heading,
+                l,
+                x,
+                value_base + pitch * k as f32,
+                value_px,
+                t.pal.info,
+                None,
+            );
+        }
+    }
+    bottom
+}
+
+pub fn info_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, items: &[(&str, String)]) -> f32 {
+    let m = &t.m;
+    let (card_x, right) = (m.margin, m.w as f32 - m.margin);
+    let x = card_x + m.inner;
+    let width = right - m.inner - x;
+    let (ink_top, _) = f.heading.ink(m.row_title_px);
+    let (to_value, pitch) = (m.dp(20.2), m.dp(19.0));
+    let blocks: Vec<Vec<String>> = items
+        .iter()
+        .map(|(_, v)| {
+            v.lines()
+                .flat_map(|l| wrap(c, &f.body, l, m.sub_px, width))
+                .collect()
+        })
+        .collect();
+    let mut bases = Vec::new();
+    let mut title_top = top + m.dp(23.5);
+    let mut last = title_top;
+    for lines in &blocks {
+        let base = title_top - ink_top;
+        bases.push(base);
+        last = base + to_value + pitch * lines.len().saturating_sub(1) as f32;
+        title_top = last + m.dp(33.0);
+    }
+    let bottom = last + m.dp(24.0);
+    c.fill_round_rect(
+        card_x,
+        top,
+        right - card_x,
+        bottom - top,
+        m.card_radius,
+        t.pal.card,
+    );
+    for ((title, _), (lines, base)) in items.iter().zip(blocks.iter().zip(&bases)) {
+        c.text(
+            &f.heading,
+            title,
+            x,
+            *base,
+            m.row_title_px,
+            t.pal.info,
+            Some(width),
+        );
+        for (k, l) in lines.iter().enumerate() {
+            c.text(
+                &f.body,
+                l,
+                x,
+                base + to_value + pitch * k as f32,
+                m.sub_px,
+                t.pal.subtitle,
+                None,
+            );
+        }
+    }
+    bottom
+}
+
+const OUTPUT_PITCH_DP: f32 = 19.0;
+
+const OUTPUT_TOP_DP: f32 = 18.0;
+
+const OUTPUT_FOOT_DP: f32 = 20.0;
+
+fn output_line<'f>(c: &Canvas, t: &Theme, f: &'f Fonts, line: &str) -> (&'f Face, Vec<String>) {
+    let m = &t.m;
+    let face = if line.chars().all(|ch| f.mono.has(ch)) {
+        &f.mono
+    } else {
+        &f.body
+    };
+    let parts = wrap(
+        c,
+        face,
+        line,
+        m.sub_px,
+        m.w as f32 - 2.0 * (m.margin + m.inner),
+    );
+    (
+        face,
+        if parts.is_empty() {
+            vec![String::new()]
+        } else {
+            parts
+        },
+    )
+}
+
+fn output_layout(t: &Theme, f: &Fonts) -> (f32, f32, f32) {
+    let m = &t.m;
+    let pitch = m.dp(OUTPUT_PITCH_DP);
+    let (ink_top, ink_bottom) = f.body.ink(m.sub_px);
+    let base = (pitch - ink_top - ink_bottom) / 2.0;
+    (
+        base,
+        m.dp(OUTPUT_TOP_DP) - (base + ink_top),
+        m.dp(OUTPUT_FOOT_DP) - (pitch - base),
+    )
+}
+
+pub fn output_edges(c: &Canvas, t: &Theme, f: &Fonts, top: f32, lines: &[String]) -> Vec<f32> {
+    let pitch = t.m.dp(OUTPUT_PITCH_DP);
+    let (_, above, below) = output_layout(t, f);
+    let mut y = top.round();
+    let mut edges = Vec::with_capacity(lines.len() + 1);
+    edges.push(y);
+    for (k, line) in lines.iter().enumerate() {
+        let (_, parts) = output_line(c, t, f, line);
+        let pad = if k == 0 { above } else { 0.0 } + if k + 1 == lines.len() { below } else { 0.0 };
+        y += (pitch * parts.len() as f32 + pad).round();
+        edges.push(y);
+    }
+    edges
+}
+
+pub fn output_row(c: &mut Canvas, t: &Theme, f: &Fonts, lines: &[String], i: usize) {
+    let m = &t.m;
+    let pitch = m.dp(OUTPUT_PITCH_DP);
+    let (base, above, _) = output_layout(t, f);
+    let y0 = if i == 0 { 0.0 } else { -m.card_radius };
+    let y1 = c.h as f32
+        + if i + 1 == lines.len() {
+            0.0
+        } else {
+            m.card_radius
+        };
+    c.clear(t.pal.bg);
+    c.fill_round_rect(
+        m.margin,
+        y0,
+        m.w as f32 - 2.0 * m.margin,
+        y1 - y0,
+        m.card_radius,
+        t.pal.card,
+    );
+    let (face, parts) = output_line(c, t, f, &lines[i]);
+    let first = base + if i == 0 { above } else { 0.0 };
+    for (k, part) in parts.iter().enumerate() {
+        c.text(
+            face,
+            part,
+            m.margin + m.inner,
+            first + pitch * k as f32,
+            m.sub_px,
+            t.pal.info,
+            None,
+        );
+    }
+}
+
+pub fn theme_picker(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32) -> Block {
+    let m = &t.m;
+    let gap = m.dp(4.0);
+    let slot_w = ((m.w as f32 - m.margin * 2.0 - gap) / 2.0).min(m.dp(196.0));
+    let x0 = (m.w as f32 - (slot_w * 2.0 + gap)) / 2.0;
+    let (ring, inset) = (m.dp(3.0), m.dp(6.0));
+    let tile = slot_w - inset * 2.0;
+    let label_px = m.dp(15.9);
+    let (ink_top, ink_bottom) = f.heading.ink(label_px);
+    let caption_base = top + slot_w + m.dp(11.0) - ink_top;
+    let bottom = caption_base + ink_bottom;
+    let mut rects = Vec::new();
+    let modes = [
+        (texts::settings::LIGHT_MODE, false),
+        (texts::settings::DARK_MODE, true),
+    ];
+    for (i, (label, dark)) in modes
+        .map(|(label, dark)| (l.pick(label), dark))
+        .into_iter()
+        .enumerate()
+    {
+        let sx = x0 + (slot_w + gap) * i as f32;
+        let on = t.dark == dark;
+        if on {
+            let r = m.dp(26.0) - ring / 2.0;
+            c.stroke_round_rect(
+                sx + ring / 2.0,
+                top + ring / 2.0,
+                slot_w - ring,
+                slot_w - ring,
+                r,
+                ring,
+                t.pal.accent,
+            );
+        }
+        theme_tile(c, t, sx + inset, top + inset, tile, tile, dark);
+        let w = c.text_width(&f.heading, label, label_px);
+        let color = if on { t.pal.accent } else { t.pal.info };
+        c.text(
+            &f.heading,
+            label,
+            sx + (slot_w - w) / 2.0,
+            caption_base,
+            label_px,
+            color,
+            None,
+        );
+        rects.push(Rect::new(sx, top, slot_w, bottom - top));
+    }
+    Block {
+        bottom,
+        rows: rects,
+    }
+}
+
+pub struct SystemCard<'a> {
+    pub role: &'a str,
+    pub name: &'a str,
+    pub detail: &'a str,
+    pub mark: SystemMark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemMark {
+    Check(bool),
+
+    Opens,
+}
+
+const SYSTEM_CARD_DP: f32 = 132.0;
+const SYSTEM_NAME_DP: f32 = 30.0;
+
+pub fn system_cards(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, cards: &[SystemCard]) -> Block {
+    let m = &t.m;
+    let (x, w, h) = (m.margin, m.w as f32 - m.margin * 2.0, m.dp(SYSTEM_CARD_DP));
+    let mut rows = Vec::new();
+    let mut y = top;
+    for card in cards {
+        let r = Rect::new(x, y, w, h);
+        system_card(c, t, f, r, card);
+        rows.push(r);
+        y += h + m.card_gap;
+    }
+    Block {
+        bottom: y - m.card_gap,
+        rows,
+    }
+}
+
+fn system_card(c: &mut Canvas, t: &Theme, f: &Fonts, r: Rect, card: &SystemCard) {
+    let m = &t.m;
+    c.fill_round_rect(r.x, r.y, r.w, r.h, m.card_radius, t.pal.card);
+    let (x, cy) = (r.x + m.inner, r.y + r.h / 2.0);
+    let room = r.w - m.inner * 2.0 - m.dp(36.0);
+    let px = fitted_px(
+        c,
+        &f.title,
+        card.name,
+        m.dp(SYSTEM_NAME_DP),
+        m.dp(20.0),
+        room,
+    );
+    let ink = |face: &Face, px: f32| {
+        let (top, bottom) = face.ink(px);
+        bottom - top
+    };
+    let (role_h, name_h, detail_h) = (
+        ink(&f.label, m.label_px),
+        ink(&f.title, px),
+        ink(&f.body, m.sub_px),
+    );
+    let (above, below) = (m.dp(12.0), m.dp(12.0));
+    let mut y = cy - (role_h + above + name_h + below + detail_h) / 2.0;
+    c.text_top(
+        &f.label,
+        card.role,
+        x,
+        y,
+        m.label_px,
+        t.pal.section,
+        Some(room),
+    );
+    y += role_h + above;
+    let name_ink = if card.mark == SystemMark::Opens {
+        t.pal.accent
+    } else {
+        t.pal.text
+    };
+
+    let cut = (c.text_width(&f.title, card.name, px) > room + 1.0).then_some(room);
+    c.text_top(&f.title, card.name, x, y, px, name_ink, cut);
+    y += name_h + below;
+    c.text_top(
+        &f.body,
+        card.detail,
+        x,
+        y,
+        m.sub_px,
+        t.pal.subtitle,
+        Some(room),
+    );
+    let right = r.x + r.w;
+    match card.mark {
+        SystemMark::Check(on) => check_circle(c, t, right - m.inner - m.dp(12.0), cy, on),
+        SystemMark::Opens => chevron(c, t, right - m.chevron_inset, cy, t.pal.chevron),
+    }
+}
+
+pub fn check_circle(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, on: bool) {
+    let m = &t.m;
+    let d = m.dp(24.0);
+    if on {
+        c.fill_circle(cx, cy, d / 2.0, t.pal.accent);
+        let s = d * 0.5;
+        c.line(
+            cx - s * 0.42,
+            cy + s * 0.02,
+            cx - s * 0.1,
+            cy + s * 0.32,
+            m.stroke,
+            Rgba::rgb(255, 255, 255),
+        );
+        c.line(
+            cx - s * 0.1,
+            cy + s * 0.32,
+            cx + s * 0.44,
+            cy - s * 0.3,
+            m.stroke,
+            Rgba::rgb(255, 255, 255),
+        );
+    } else {
+        c.stroke_circle(cx, cy, d / 2.0 - m.dp(1.0), m.dp(2.0), t.pal.switch_off);
+    }
+}
+
+fn fitted_px(c: &Canvas, face: &Face, text: &str, most: f32, least: f32, room: f32) -> f32 {
+    let w = c.text_width(face, text, most);
+    if w <= room {
+        most
+    } else {
+        (most * room / w).max(least)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Letters,
+
+    Shifted,
+
+    Digits,
+
+    Symbols,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    Char(char),
+    Shift,
+    Backspace,
+    Space,
+    Enter,
+
+    Show(Layer),
+}
+
+fn rows(layer: Layer) -> [&'static str; 3] {
+    match layer {
+        Layer::Letters | Layer::Shifted => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        Layer::Digits => ["1234567890", "-/:;()$&@\"", ".,?!'"],
+        Layer::Symbols => ["[]{}#%^*+=", "_\\|~<>`", ".,?!'"],
+    }
+}
+
+const KEY_H_DP: f32 = 44.0;
+
+pub const KEY_RADIUS_DP: f32 = 6.0;
+const KEY_GAP_X_DP: f32 = 5.5;
+
+const KEY_WORD_INSET_DP: f32 = 8.0;
+const KEY_GAP_Y_DP: f32 = 11.0;
+const KEYBOARD_PAD_X_DP: f32 = 3.5;
+const KEYBOARD_TOP_DP: f32 = 9.0;
+
+const KEYBOARD_BOTTOM_DP: f32 = 26.0;
+
+pub fn keyboard_height(t: &Theme) -> f32 {
+    let m = &t.m;
+    m.dp(KEYBOARD_TOP_DP + 4.0 * KEY_H_DP + 3.0 * KEY_GAP_Y_DP + KEYBOARD_BOTTOM_DP)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn keyboard(
+    c: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    l: Lang,
+    top: f32,
+    layer: Layer,
+    pressed: Option<Cap>,
+    enter: &str,
+) -> Vec<(Rect, Cap)> {
+    let m = &t.m;
+    let w = m.w as f32;
+    let kb_w = w.min(m.dp(680.0));
+    let kb_x = (w - kb_w) / 2.0;
+    let (panel, key, side, ink, shadow) = if t.dark {
+        (
+            Rgba::rgb(18, 18, 18),
+            Rgba::rgb(58, 58, 58),
+            Rgba::rgb(38, 38, 38),
+            Rgba::rgb(237, 237, 237),
+            Rgba::rgb(0, 0, 0),
+        )
+    } else {
+        (
+            Rgba::rgb(224, 226, 231),
+            Rgba::rgb(255, 255, 255),
+            Rgba::rgb(193, 198, 207),
+            Rgba::rgb(0, 0, 0),
+            Rgba::rgb(138, 141, 147),
+        )
+    };
+    c.fill_rect(0.0, top, w, keyboard_height(t), panel);
+    let (pad, gx, gy, kh) = (
+        m.dp(KEYBOARD_PAD_X_DP),
+        m.dp(KEY_GAP_X_DP),
+        m.dp(KEY_GAP_Y_DP),
+        m.dp(KEY_H_DP),
+    );
+    let kw = (kb_w - pad * 2.0 - gx * 9.0) / 10.0;
+    let side_w = kw * 1.35;
+    let row_top = |r: usize| top + m.dp(KEYBOARD_TOP_DP) + r as f32 * (kh + gy);
+    let mut keys: Vec<(Rect, Cap)> = Vec::new();
+    let [first, second, third] = rows(layer);
+
+    let centred =
+        |n: usize, width: f32| kb_x + (kb_w - (n as f32 * width + (n as f32 - 1.0) * gx)) / 2.0;
+    for (r, row) in [first, second].iter().enumerate() {
+        let n = row.chars().count();
+        let x0 = centred(n, kw);
+        for (k, ch) in row.chars().enumerate() {
+            keys.push((
+                Rect::new(x0 + k as f32 * (kw + gx), row_top(r), kw, kh),
+                Cap::Char(ch),
+            ));
+        }
+    }
+    let (left, right) = (kb_x + pad, kb_x + kb_w - pad - side_w);
+    let shift = match layer {
+        Layer::Letters | Layer::Shifted => Cap::Shift,
+        Layer::Digits => Cap::Show(Layer::Symbols),
+        Layer::Symbols => Cap::Show(Layer::Digits),
+    };
+    keys.push((Rect::new(left, row_top(2), side_w, kh), shift));
+    let n = third.chars().count();
+    let room = right - gx * 2.0 - (left + side_w + gx * 2.0);
+    let mid_w = ((room - (n as f32 - 1.0) * gx) / n as f32).min(kw * 1.4);
+    let x0 = centred(n, mid_w);
+    for (k, ch) in third.chars().enumerate() {
+        keys.push((
+            Rect::new(x0 + k as f32 * (mid_w + gx), row_top(2), mid_w, kh),
+            Cap::Char(ch),
+        ));
+    }
+    keys.push((Rect::new(right, row_top(2), side_w, kh), Cap::Backspace));
+    let switch = match layer {
+        Layer::Letters | Layer::Shifted => Cap::Show(Layer::Digits),
+        Layer::Digits | Layer::Symbols => Cap::Show(Layer::Letters),
+    };
+
+    let inset = m.dp(KEY_WORD_INSET_DP);
+    let enter_w =
+        (c.text_width(&f.heading, enter, m.sub_px) + inset * 2.0).clamp(kw * 2.2, kw * 3.6);
+    let space_x = left + side_w + gx + kw + gx;
+    let space_w = kb_x + kb_w - pad - enter_w - gx - kw - gx - space_x;
+    keys.push((Rect::new(left, row_top(3), side_w, kh), switch));
+    keys.push((
+        Rect::new(left + side_w + gx, row_top(3), kw, kh),
+        Cap::Char(','),
+    ));
+    keys.push((Rect::new(space_x, row_top(3), space_w, kh), Cap::Space));
+    keys.push((
+        Rect::new(space_x + space_w + gx, row_top(3), kw, kh),
+        Cap::Char('.'),
+    ));
+    keys.push((
+        Rect::new(kb_x + kb_w - pad - enter_w, row_top(3), enter_w, kh),
+        Cap::Enter,
+    ));
+
+    let radius = m.dp(KEY_RADIUS_DP);
+    let glyph_px = m.dp(21.0);
+    for &(r, cap) in &keys {
+        let plain = matches!(cap, Cap::Char(_) | Cap::Space);
+        let base = match cap {
+            Cap::Enter => t.pal.accent,
+            Cap::Shift if layer == Layer::Shifted => key,
+            _ if plain => key,
+            _ => side,
+        };
+        let fill = if pressed == Some(cap) {
+            mix(base, ink, 0.16)
+        } else {
+            base
+        };
+        if !t.dark {
+            c.fill_round_rect(
+                r.x,
+                r.y + m.dp(1.0),
+                r.w,
+                r.h,
+                radius,
+                shadow.with_alpha(110),
+            );
+        }
+        c.fill_round_rect(r.x, r.y, r.w, r.h, radius, fill);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        match cap {
+            Cap::Char(ch) => {
+                let label = if layer == Layer::Shifted {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                c.text_center(&f.heading, &label.to_string(), cx, cy, glyph_px, ink);
+            }
+            Cap::Space => c.text_center_in(
+                &f.body,
+                l.pick(texts::keyboard::SPACE),
+                cx,
+                cy,
+                m.sub_px,
+                ink,
+                r.w - inset * 2.0,
+            ),
+            Cap::Enter => c.text_center_in(
+                &f.heading,
+                enter,
+                cx,
+                cy,
+                m.sub_px,
+                Rgba::rgb(255, 255, 255),
+                r.w - inset * 2.0,
+            ),
+            Cap::Show(Layer::Digits) => c.text_center(&f.heading, "123", cx, cy, m.sub_px, ink),
+            Cap::Show(Layer::Symbols) => c.text_center(&f.heading, "#+=", cx, cy, m.sub_px, ink),
+            Cap::Show(_) => c.text_center(&f.heading, "abc", cx, cy, m.sub_px, ink),
+            Cap::Shift => {
+                let s = m.dp(9.0);
+                let pts = [
+                    (cx, cy - s),
+                    (cx + s, cy),
+                    (cx + s * 0.45, cy),
+                    (cx + s * 0.45, cy + s * 0.9),
+                    (cx - s * 0.45, cy + s * 0.9),
+                    (cx - s * 0.45, cy),
+                    (cx - s, cy),
+                ];
+                if layer == Layer::Shifted {
+                    c.fill_convex(&pts[..3], ink);
+                    c.fill_convex(&[pts[0], pts[6], pts[5]], ink);
+                    c.fill_rect(
+                        cx - s * 0.45,
+                        cy - m.dp(0.5),
+                        s * 0.9,
+                        s * 0.9 + m.dp(0.5),
+                        ink,
+                    );
+                } else {
+                    for k in 0..pts.len() {
+                        let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+                        c.line(a.0, a.1, b.0, b.1, m.dp(1.6), ink);
+                    }
+                }
+            }
+            Cap::Backspace => {
+                let (hw, hh) = (m.dp(11.0), m.dp(8.0));
+                let pts = [
+                    (cx - hw, cy),
+                    (cx - hw * 0.45, cy - hh),
+                    (cx + hw, cy - hh),
+                    (cx + hw, cy + hh),
+                    (cx - hw * 0.45, cy + hh),
+                ];
+                for k in 0..pts.len() {
+                    let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+                    c.line(a.0, a.1, b.0, b.1, m.dp(1.6), ink);
+                }
+                let (xc, s) = (cx + hw * 0.22, m.dp(3.6));
+                c.line(xc - s, cy - s, xc + s, cy + s, m.dp(1.6), ink);
+                c.line(xc - s, cy + s, xc + s, cy - s, m.dp(1.6), ink);
+            }
+        }
+    }
+
+    keys.into_iter()
+        .map(|(r, cap)| {
+            (
+                Rect::new(r.x - gx / 2.0, r.y - gy / 2.0, r.w + gx, r.h + gy),
+                cap,
+            )
+        })
+        .collect()
+}
+
+fn theme_tile(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, h: f32, dark: bool) {
+    let (top, bottom) = (Rgba::rgb(77, 113, 246), Rgba::rgb(115, 184, 249));
+    let grad = |py: f32| mix(top, bottom, (py - y) / h);
+    c.fill_round_rect_graded(x, y, w, h, t.m.dp(20.0), &grad);
+    let card = if dark {
+        Rgba::rgb(0, 0, 0).with_alpha(51)
+    } else {
+        Rgba::rgb(255, 255, 255).with_alpha(51)
+    };
+    let lw = h * 0.027;
+    for (c0, c1) in [(0.218f32, 0.472f32), (0.523, 0.779)] {
+        c.fill_round_rect(
+            x + w * 0.069,
+            y + h * c0,
+            w * 0.86,
+            h * (c1 - c0),
+            w * 0.045,
+            card,
+        );
+        for (at, end) in [(0.37f32, 0.841f32), (0.64, 0.622)] {
+            let ly = y + h * (c0 + (c1 - c0) * at);
+            let base = grad(ly);
+            let ink = if dark {
+                mix(base, Rgba::rgb(180, 190, 190), 0.45)
+            } else {
+                mix(base, Rgba::rgb(0, 0, 0), 0.14)
+            };
+            c.line(
+                x + w * 0.162 + lw / 2.0,
+                ly,
+                x + w * end - lw / 2.0,
+                ly,
+                lw,
+                ink,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(art: &(Canvas, i32, i32), x: f32, y: f32) -> [u8; 4] {
+        let (c, ox, oy) = art;
+        let i = ((y as i32 - oy) as usize * c.w as usize + (x as i32 - ox) as usize) * 4;
+        c.data[i..i + 4].try_into().unwrap()
+    }
+
+    fn ink_box(c: &Canvas, area: Rect, keep: impl Fn(&[u8]) -> bool) -> (f32, f32, f32, f32) {
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for y in area.y as u32..(area.y + area.h) as u32 {
+            for x in area.x as u32..(area.x + area.w) as u32 {
+                let i = ((y * c.w + x) * 4) as usize;
+                if keep(&c.data[i..i + 4]) {
+                    b = (
+                        b.0.min(x as f32),
+                        b.1.min(y as f32),
+                        b.2.max(x as f32 + 1.0),
+                        b.3.max(y as f32 + 1.0),
+                    );
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn the_slot_is_cut_out_of_a_badge_as_the_stock_bar_draws_nfc() {
+        let t = Theme::dark(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let (art, _, oy, side) =
+            badge(&t, &f, "B", 1000.0, t.m.status_cy, Rgba::rgb(255, 255, 255));
+        assert!((side - 38.0).abs() < 0.1);
+        let alpha = |x: u32, y: u32| art.data[((y * art.w + x) * 4 + 3) as usize];
+        let rows: Vec<u32> = (0..art.h)
+            .filter(|&y| (0..art.w).any(|x| alpha(x, y) > 128))
+            .collect();
+        let cols = (0..art.w)
+            .filter(|&x| (0..art.h).any(|y| alpha(x, y) > 128))
+            .count();
+        assert!(
+            (rows.len() as i32 - 38).abs() <= 1 && (cols as i32 - 38).abs() <= 1,
+            "{} by {cols}",
+            rows.len()
+        );
+        let middle = oy as f32 + (rows[0] + rows[rows.len() - 1] + 1) as f32 / 2.0;
+        assert!(
+            (middle - t.m.status_cy).abs() <= 1.0,
+            "on the bar's middle: {middle}"
+        );
+
+        let inner = rows[0] + 6..rows[rows.len() - 1] - 5;
+        let cut = inner
+            .filter(|&y| (6..art.w - 6).any(|x| alpha(x, y) < 64))
+            .count();
+        assert!(
+            (cut as i32 - 20).abs() <= 1,
+            "the capital cut out: {cut} rows"
+        );
+    }
+
+    #[test]
+    fn the_lock_opens_its_shackle_up_with_its_right_leg_out_and_its_keyhole_cut() {
+        let t = Theme::dark(1200, 2608, 3.0);
+        let (m, white, cy) = (&t.m, Rgba::rgb(255, 255, 255), t.m.status_cy);
+        let (shut, ox, oy, w) = lock_mark(&t, false, 1000.0, cy, white);
+        let (open, _, _, _) = lock_mark(&t, true, 1000.0, cy, white);
+        let alpha = |art: &Canvas, x: f32, y: f32| {
+            art.data[(((y - oy as f32) as u32 * art.w + (x - ox as f32) as u32) * 4 + 3) as usize]
+        };
+        let rows = |art: &Canvas| -> Vec<u32> {
+            (0..art.h)
+                .filter(|&y| (0..art.w).any(|x| art.data[((y * art.w + x) * 4 + 3) as usize] > 128))
+                .collect()
+        };
+        let (shut_rows, open_rows) = (rows(&shut), rows(&open));
+        assert!(
+            (shut_rows.len() as i32 - 38).abs() <= 1,
+            "12.67 dp tall shut: {}",
+            shut_rows.len()
+        );
+        let middle = oy as f32 + (shut_rows[0] + shut_rows[shut_rows.len() - 1] + 1) as f32 / 2.0;
+        assert!((middle - cy).abs() <= 1.0, "on the bar's middle: {middle}");
+        assert!(
+            ((shut_rows[0] - open_rows[0]) as f32 - m.dp(LOCK_RISE_DP)).abs() <= 1.0,
+            "open, the shackle rises"
+        );
+        assert_eq!(shut_rows.last(), open_rows.last(), "on the same body");
+
+        let (mid, body) = (
+            1000.0 - w / 2.0,
+            cy + m.dp(LOCK_MARK_H_DP) / 2.0 - m.dp(LOCK_BODY_H_DP),
+        );
+        let leg = mid + (m.dp(LOCK_SHACKLE_W_DP) - m.dp(LOCK_STROKE_DP)) / 2.0;
+        assert!(alpha(&shut, leg, body - 2.0) > 200 && alpha(&open, leg, body - 2.0) < 30);
+
+        let keyhole = body + m.dp(LOCK_BODY_H_DP) * 0.42;
+        assert!(alpha(&shut, mid, keyhole) < 30 && alpha(&shut, mid - m.dp(3.0), keyhole) > 200);
+    }
+
+    #[test]
+    fn the_bolts_stand_past_the_battery_as_the_stock_bar_draws_them() {
+        let t = Theme::dark(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let draw = |kind| {
+            let mut c = Canvas::filled(1200, 160, Rgba::rgb(0, 0, 0));
+            let bar = Bar {
+                clock: "01:27",
+                battery: Some((64, Some(kind))),
+                data: None,
+                slot: None,
+                temp: None,
+            };
+            status_bar(&mut c, &t, &f, &bar, t.pal.status);
+            c
+        };
+
+        let cover = |p: &[u8]| p[0] as f32 / t.pal.battery.bolt.a as f32;
+        let steps = |c: &Canvas| -> Vec<u32> {
+            let lefts: Vec<(u32, u32)> = (40..120)
+                .filter_map(|y| {
+                    (1064..1100)
+                        .find(|&x| cover(&c.data[((y * 1200 + x) * 4) as usize..]) > 0.6)
+                        .map(|x| (y, x))
+                })
+                .collect();
+            lefts
+                .windows(2)
+                .filter(|w| w[1].1 >= w[0].1 + 3)
+                .map(|w| w[1].0)
+                .collect()
+        };
+        let quick = draw(Bolt::Quick);
+        let ink = ink_box(&quick, Rect::new(1064.0, 40.0, 36.0, 80.0), |p| {
+            cover(p) > 0.25
+        });
+        assert_eq!(ink, (1069.0, 60.0, 1086.0, 94.0), "where the stock bolt is");
+        assert_eq!(
+            steps(&quick),
+            [76, 85],
+            "two steps where the stock bolt's are"
+        );
+        let plain = draw(Bolt::Charging);
+        let ink = ink_box(&plain, Rect::new(1064.0, 40.0, 36.0, 80.0), |p| {
+            cover(p) > 0.25
+        });
+        assert!(
+            ink.0 >= 1068.0
+                && ink.2 <= 1092.0
+                && ((ink.1 + ink.3) / 2.0 - t.m.status_cy).abs() <= 1.0,
+            "in the same box: {ink:?}"
+        );
+        assert_eq!(
+            steps(&plain).len(),
+            1,
+            "one step while the charger charges as it may"
+        );
+    }
+
+    #[test]
+    fn the_bars_round_button_mirrors_the_back_control_and_centres_its_glyph() {
+        let t = Theme::light(1440, 3200, 3.5);
+        let (back, button) = (back_rect(&t), button_rect(&t));
+        assert_eq!(
+            (button.x + button.w, button.y, button.w, button.h),
+            (1440.0 - back.x, back.y, back.w, back.h)
+        );
+        let (cx, cy, r) = button_disc(&t);
+        let disc = Rect::new(cx - r, cy - r, r * 2.0, r * 2.0);
+        for glyph in [Glyph::Terminal, Glyph::Done] {
+            let mut c = Canvas::new(1440, 400);
+            button_glyph(&mut c, &t, glyph, Rgba::rgb(0, 0, 0));
+            let (l, top, right, bottom) = ink_box(&c, disc, |p| p[3] > 0);
+            let ((x, y), size) = (
+                ((l + right) / 2.0, (top + bottom) / 2.0),
+                (right - l, bottom - top),
+            );
+            assert!(
+                (x - cx).abs() <= 1.0 && (y - cy).abs() <= 1.0,
+                "{glyph:?} centred on the disc: ({x}, {y}) for ({cx}, {cy})"
+            );
+            assert!(
+                size.0 < r * 1.2 && size.1 < r,
+                "{glyph:?} well inside it: {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_cursor_stands_where_the_stock_field_puts_it() {
+        let f = crate::font::bundled();
+
+        let t = Theme::light(1440, 3200, 3.5);
+        let (x, w, cy) = (t.m.dp(48.0), t.m.dp(340.0), t.m.dp(60.0));
+        let px = t.m.row_title_px;
+        let (ink_top, ink_bottom) = f.heading.ink(px);
+        let base = cy - (ink_top + ink_bottom) / 2.0;
+        let (line_top, line_bottom) = f.heading.line(px);
+
+        let blue = |p: &[u8]| p[2] as i32 - p[0] as i32 > 60;
+        for text in ["", "bf"] {
+            let mut c = Canvas::new(t.m.w, t.m.dp(120.0) as u32);
+            let field = search_field(&mut c, &t, &f, x, w, cy, text, "搜索功能与分区");
+            assert_eq!(
+                ink_box(&c, field.field, blue).0,
+                f32::MAX,
+                "{text:?}: the field is drawn without its cursor"
+            );
+
+            c.lay(&field.caret.art, field.caret.x, field.caret.y, 1.0);
+            let (cl, ct, cr, cb) = ink_box(&c, field.field, blue);
+            let left = x + t.m.search_text_inset + c.text_width(&f.heading, text, px);
+            let across = format!("{cl}..{cr} × {ct}..{cb}");
+            assert!(
+                (cl - left).abs() <= 1.0 && (cr - left - t.m.dp(2.0)).abs() <= 1.0,
+                "{text:?}: 2 dp wide from where the next character goes: {across}"
+            );
+            assert!(
+                (ct - (base + line_top)).abs() <= 1.0 && (cb - (base + line_bottom)).abs() <= 1.0,
+                "{text:?}: as tall as the line: {across}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_battery_fills_its_level_in_the_colour_of_its_state() {
+        let f = crate::font::bundled();
+        let t = Theme::light(1200, 2608, 3.0);
+        let ink = t.pal.battery;
+        let (right, cy) = (1000.0, 77.0);
+
+        let rgba = |c: Rgba| [c.r, c.g, c.b, c.a];
+        let half = battery(&t, &f, 50, false, right, cy);
+        assert_eq!(
+            pixel(&half, 948.0, cy - 15.0),
+            rgba(ink.level),
+            "a quarter in is filled"
+        );
+        assert_eq!(
+            pixel(&half, 983.0, cy - 15.0),
+            rgba(ink.empty),
+            "three quarters in is empty"
+        );
+        let charging = battery(&t, &f, 50, true, right, cy);
+        assert_eq!(
+            pixel(&charging, 948.0, cy - 15.0),
+            rgba(ink.charging),
+            "the cable in fills green"
+        );
+        let low = battery(&t, &f, 15, false, right, cy);
+        assert_eq!(
+            pixel(&low, 935.0, cy),
+            rgba(ink.low),
+            "low and unplugged fills red"
+        );
+        assert_eq!(
+            pixel(&low, 948.0, cy - 15.0),
+            rgba(ink.empty),
+            "past 15% it is empty"
+        );
+        let low_charging = battery(&t, &f, 15, true, right, cy);
+        assert_eq!(
+            pixel(&low_charging, 935.0, cy),
+            rgba(ink.charging),
+            "low but charging stays green"
+        );
+        let full = battery(&t, &f, 100, false, right, cy);
+        assert_eq!(
+            pixel(&full, right - 1.5, cy),
+            rgba(ink.level),
+            "a full battery fills its cap"
+        );
+    }
+
+    #[test]
+    fn digits_are_cut_out_of_a_plain_fill_and_white_over_a_coloured_one() {
+        let f = crate::font::bundled();
+        let t = Theme::dark(1200, 2608, 3.0);
+        let (right, cy) = (1000.0, 77.0);
+
+        let holes = |art: &(Canvas, i32, i32)| -> usize {
+            let mut n = 0;
+            for y in (cy - 15.0) as i32..(cy + 15.0) as i32 {
+                for x in 945..985 {
+                    n += usize::from(pixel(art, x as f32, y as f32)[3] < 40);
+                }
+            }
+            n
+        };
+        assert!(
+            holes(&battery(&t, &f, 100, false, right, cy)) > 60,
+            "the digits show the page through"
+        );
+        assert_eq!(
+            holes(&battery(&t, &f, 100, true, right, cy)),
+            0,
+            "white digits over green"
+        );
+        assert_eq!(
+            holes(&battery(&t, &f, 15, false, right, cy)),
+            0,
+            "white digits over red"
+        );
+    }
+
+    #[test]
+    fn wrapping_keeps_brackets_punctuation_and_words_with_their_text() {
+        let f = crate::font::bundled();
+        let c = Canvas::new(1, 1);
+        let px = 40.0;
+        let texts = [
+            "Skyward 是自由软件：你可以按照自由软件基金会发布的 GNU 通用公共许可证第 3 版，或者（由你选择）任何更新的版本，重新发布和修改它。",
+            "You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.",
+            "Skyward 的界面文字使用小米的 MiSans 字体，按《MiSans 字体知识产权许可协议》免费使用。",
+            "boot、init_boot、vendor_boot、dtbo、vbmeta 和 recovery",
+            "Copyright 2026 The Kirk Mono Project Authors (https://github.com/kirklin/kirk-mono)",
+            "This phone's system doesn't make an emptied data partition anew when it starts, so it can't be wiped.",
+            "This zip isn't signed. Turn off “Verify zip signatures”, then try again.",
+            "這個刷機包未簽署，請關閉「驗證刷機包簽章」後重試。",
+        ];
+        let latin = |ch: char| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '\'')
+        };
+        for text in texts {
+            for ems in 6..30 {
+                let max_w = ems as f32 * px;
+                let lines = wrap(&c, &f.body, text, px, max_w);
+                for l in &lines {
+                    assert!(
+                        !(l.chars().count() > 1 && l.ends_with(|ch| NO_LINE_END.contains(ch))),
+                        "{l:?} ends on an opening bracket: {lines:?}"
+                    );
+                    assert!(
+                        !l.starts_with(|ch| NO_LINE_START.contains(ch)),
+                        "{l:?} starts with closing punctuation: {lines:?}"
+                    );
+                }
+                let squeezed = |s: &str| s.chars().filter(|ch| *ch != ' ').collect::<String>();
+                assert_eq!(
+                    squeezed(&lines.concat()),
+                    squeezed(text),
+                    "nothing lost at {ems} em"
+                );
+                for word in text.split(|ch: char| !latin(ch)).filter(|w| !w.is_empty()) {
+                    if c.text_width(&f.body, word, px) <= max_w {
+                        assert!(
+                            lines.iter().any(|l| l.contains(word)),
+                            "{word:?} broken at {ems} em: {lines:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_s_words_and_quotation_marks_stay_with_their_text() {
+        let f = crate::font::bundled();
+        let c = Canvas::new(1, 1);
+        let px = 40.0;
+
+        let texts = [
+            (
+                "Güncelleme birleştirilene kadar super içindeki bölümler yazılmaz. Lütfen işlem bitene kadar kapatmayın.",
+                ".,",
+                "",
+            ),
+            (
+                "Разделы в super не прошиваются, пока обновление не объединено. Выключите «Проверять подписи» и повторите.",
+                ".,»",
+                "«",
+            ),
+            (
+                "Dieses Zip ist nicht signiert. Schalte „Zip-Signaturen prüfen“ aus und versuche es dann erneut.",
+                ".“",
+                "„",
+            ),
+            (
+                "Ce zip n’est pas signé. Désactivez «\u{a0}Vérifier les signatures\u{a0}» puis réessayez\u{a0}: rien n’a été écrit.",
+                ".»",
+                "«",
+            ),
+            (
+                "Gói này không có chữ ký. Hãy tắt “Xác minh chữ ký zip” rồi thử lại.",
+                ".”",
+                "“",
+            ),
+            (
+                "このパッケージは署名されていません。「署名を検証」をオフにして、もういちどインストールしてください。",
+                "。、」ー",
+                "「",
+            ),
+        ];
+        for (text, closes, opens) in texts {
+            for ems in 6..30 {
+                let max_w = ems as f32 * px;
+                let lines = wrap(&c, &f.body, text, px, max_w);
+                for l in &lines {
+                    assert!(
+                        !(l.chars().count() > 1 && l.ends_with(|ch| opens.contains(ch))),
+                        "{l:?} ends on what opens: {lines:?}"
+                    );
+                    assert!(
+                        !l.starts_with(|ch| closes.contains(ch)),
+                        "{l:?} starts with what closes: {lines:?}"
+                    );
+                }
+                let squeezed = |s: &str| s.chars().filter(|ch| *ch != ' ').collect::<String>();
+                assert_eq!(
+                    squeezed(&lines.concat()),
+                    squeezed(text),
+                    "nothing lost at {ems} em"
+                );
+                for word in text
+                    .split(|ch: char| !in_word(ch))
+                    .filter(|w| !w.is_empty())
+                {
+                    if c.text_width(&f.body, word, px) <= max_w {
+                        assert!(
+                            lines.iter().any(|l| l.contains(word)),
+                            "{word:?} broken at {ems} em: {lines:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let kana = wrap(&c, &f.body, "インストールしてください", px, 6.0 * px);
+        assert!(
+            kana.len() > 1
+                && kana
+                    .iter()
+                    .all(|l| c.text_width(&f.body, l, px) <= 7.0 * px),
+            "{kana:?}"
+        );
+    }
+
+    #[test]
+    fn a_path_too_long_for_a_line_breaks_after_a_slash() {
+        let f = crate::font::bundled();
+        let c = Canvas::new(1, 1);
+        let px = 40.0;
+        let text = "/data/dalvik-cache、/data/misc/apexdata/com.android.art/dalvik-cache、/data/ota 里预编译的代码";
+        let path = "/data/misc/apexdata/com.android.art/dalvik-cache";
+        let max_w = c.text_width(&f.body, path, px) * 0.8;
+        let lines = wrap(&c, &f.body, text, px, max_w);
+        assert_eq!(lines.concat(), text, "nothing lost: {lines:?}");
+        let broken = lines
+            .iter()
+            .position(|l| l.ends_with("com.android.art/"))
+            .expect("the long path breaks after a slash");
+        assert!(
+            lines[broken].starts_with("/data/misc/"),
+            "the path starts its own line: {lines:?}"
+        );
+        assert!(
+            lines[broken + 1].starts_with("dalvik-cache"),
+            "and goes on with what follows the slash: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_title_too_long_for_its_row_goes_onto_more_lines_and_a_name_stays_on_one() {
+        let t = Theme::light(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let c = Canvas::new(1, 1);
+        let width = |line: &String| c.text_width(&f.heading, line, t.m.row_title_px);
+        let short = layout(&c, &t, &f, &Row::new("Install from internal storage"));
+        assert_eq!(
+            (short.title_lines.len(), short.h),
+            (1, t.m.row_h),
+            "a title that fits keeps its line and the row its height"
+        );
+        let title = "Aus dem internen Speicher installieren und danach in das System neu starten";
+        let long = layout(&c, &t, &f, &Row::new(title));
+        assert!(
+            long.title_lines.len() > 1 && long.title_lines.join(" ") == title,
+            "all of it, on lines: {:?}",
+            long.title_lines
+        );
+        assert!(
+            long.title_lines
+                .iter()
+                .all(|line| width(line) <= long.text_max),
+            "each line in the row: {:?}",
+            long.title_lines
+        );
+        assert!(long.h > t.m.row_h, "the row grows with its lines");
+        let under = layout(&c, &t, &f, &Row::new(title).subtitle("Vom Telefon"));
+        assert!(
+            under.h > long.h,
+            "and has the line under the title below them"
+        );
+
+        let name =
+            "OTA_ishtar_OS3.0.305.0.WMACNXM_20260412_full_package_signed_for_recovery_install.zip";
+        let file = layout(&c, &t, &f, &Row::new(name));
+        assert_eq!(
+            (file.title_lines.as_slice(), file.h),
+            ([name.to_string()].as_slice(), t.m.row_h)
+        );
+    }
+
+    #[test]
+    fn a_value_too_long_beside_its_title_has_the_room_the_title_leaves_it() {
+        let t = Theme::light(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let c = Canvas::new(1, 1);
+        let fits = layout(
+            &c,
+            &t,
+            &f,
+            &Row::new("Time zone").trail(Trail::Value("China Standard Time")),
+        );
+        assert_eq!(
+            (
+                fits.title_lines.len(),
+                fits.value_lines.len(),
+                fits.value_max,
+                fits.h
+            ),
+            (1, 1, None, t.m.row_h),
+            "side by side where they fit"
+        );
+
+        let (title, value) = (
+            "Часовой пояс устройства",
+            "Всемирное координированное время",
+        );
+        let tight = layout(&c, &t, &f, &Row::new(title).trail(Trail::Value(value)));
+        assert_eq!(
+            (tight.title_lines.join(" "), tight.value_lines.join(" ")),
+            (title.to_string(), value.to_string())
+        );
+        assert!(
+            tight.title_lines.len() > 1 && tight.value_lines.len() > 1 && tight.value_max.is_none(),
+            "{:?} {:?}",
+            tight.title_lines,
+            tight.value_lines
+        );
+        assert!(tight.title_lines.iter().all(|line| c.text_width(
+            &f.heading,
+            line,
+            t.m.row_title_px
+        ) <= tight.text_max));
+        assert!(
+            tight
+                .value_lines
+                .iter()
+                .all(|line| c.text_width(&f.value, line, t.m.sub_px) <= tight.value_w)
+        );
+        assert!(tight.h > t.m.row_h, "the row grows with them");
+
+        let name =
+            "OTA_ishtar_OS3.0.305.0.WMACNXM_20260412_full_package_signed_for_recovery_install.zip";
+        let file = layout(&c, &t, &f, &Row::new("Package").trail(Trail::Text(name)));
+        assert_eq!(
+            (file.title_lines.as_slice(), file.value_lines.len()),
+            (["Package".to_string()].as_slice(), 1)
+        );
+        assert_eq!(file.value_max, Some(file.value_w), "cut short at its room");
+    }
+
+    #[test]
+    fn a_word_too_long_for_its_place_is_set_smaller_and_a_message_goes_onto_lines() {
+        let t = Theme::light(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(1200, 2608, t.pal.bg);
+        let px = t.m.row_title_px;
+        assert_eq!(
+            c.fitting(&f.heading, "Join", px, 300.0),
+            px,
+            "a word that fits keeps its size"
+        );
+        let smaller = c.fitting(&f.heading, "Подключиться к этой сети", px, 300.0);
+        assert!(
+            smaller < px
+                && (c.text_width(&f.heading, "Подключиться к этой сети", smaller) - 300.0).abs()
+                    < 1.0,
+            "{smaller}"
+        );
+
+        let enter =
+            |keys: &[(Rect, Cap)]| keys.iter().find(|(_, cap)| *cap == Cap::Enter).unwrap().0;
+        let space =
+            |keys: &[(Rect, Cap)]| keys.iter().find(|(_, cap)| *cap == Cap::Space).unwrap().0;
+        let top = 2608.0 - keyboard_height(&t);
+        let plain = keyboard(&mut c, &t, &f, Lang::En, top, Layer::Letters, None, "Join");
+        let wide = keyboard(
+            &mut c,
+            &t,
+            &f,
+            Lang::Ru,
+            top,
+            Layer::Letters,
+            None,
+            "Расшифровка",
+        );
+        assert!(enter(&wide).w > enter(&plain).w && space(&wide).w < space(&plain).w);
+        assert_eq!(
+            enter(&wide).x + enter(&wide).w,
+            enter(&plain).x + enter(&plain).w,
+            "from the same right end"
+        );
+        assert!(
+            space(&wide).w > enter(&wide).w,
+            "and the space bar stays the widest key"
+        );
+
+        let dark = |c: &Canvas| ink_box(c, Rect::new(0.0, 2000.0, 1200.0, 608.0), |p| p[0] < 80);
+        let mut c = Canvas::filled(1200, 2608, t.pal.bg);
+        toast(&mut c, &t, &f, "Saved");
+        let one = dark(&c);
+        let mut c = Canvas::filled(1200, 2608, t.pal.bg);
+        toast(
+            &mut c,
+            &t,
+            &f,
+            "Снимок экрана сохранён во внутренней памяти телефона, в папке Pictures/Screenshots",
+        );
+        let two = dark(&c);
+        assert!(
+            two.0 >= t.m.margin && two.2 <= 1200.0 - t.m.margin,
+            "between the screen's margins: {two:?}"
+        );
+        assert!(
+            two.3 - two.1 > one.3 - one.1 && two.1 == one.1,
+            "taller, from the same top: {one:?} {two:?}"
+        );
+    }
+
+    #[test]
+    fn every_language_s_words_on_keys_and_sliders_stay_legible() {
+        let t = Theme::light(1200, 2608, 3.0);
+        let f = crate::font::bundled();
+        let mut c = Canvas::filled(1200, 2608, t.pal.bg);
+        let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        crate::canvas::watch_texts();
+        for l in Lang::ALL {
+            let file: toml::Table =
+                std::fs::read_to_string(locales.join(format!("{}.toml", l.tag())))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            let enters = [
+                texts::page::DECRYPT,
+                texts::common::CANCEL,
+                texts::common::DONE,
+                texts::search::SEARCH,
+                texts::keyboard::ENTER,
+                texts::keyboard::NEW_LINE,
+            ];
+            for enter in enters {
+                keyboard(
+                    &mut c,
+                    &t,
+                    &f,
+                    l,
+                    1000.0,
+                    Layer::Letters,
+                    None,
+                    l.pick(enter),
+                );
+            }
+            keypad(&mut c, &t, &f, l, 1000.0, None);
+            let slides: Vec<&str> = file["confirm"]
+                .as_table()
+                .unwrap()
+                .values()
+                .map(|text| text.as_str().unwrap())
+                .collect();
+            assert!(slides.len() > 10, "the sliders' words of {l:?} are read");
+            for label in slides {
+                confirm(&mut c, &t, &f, 400.0, label, false, 0.0);
+            }
+            dock_bar(
+                &t,
+                &f,
+                t.pal.bg,
+                &[
+                    l.pick(texts::common::CANCEL),
+                    l.pick(texts::files::COPY_HERE),
+                ],
+            );
+            dock_bar(
+                &t,
+                &f,
+                t.pal.bg,
+                &[
+                    l.pick(texts::common::CANCEL),
+                    l.pick(texts::files::MOVE_HERE),
+                ],
+            );
+            button(&mut c, &t, &f, 400.0, l.pick(texts::common::TRY_AGAIN));
+            button(&mut c, &t, &f, 400.0, l.pick(texts::logs::EXPORT));
+
+            let small: Vec<(String, f32)> = crate::canvas::take_watched()
+                .smaller
+                .into_iter()
+                .filter(|(_, part)| *part < 0.7)
+                .collect();
+            assert!(
+                small.is_empty(),
+                "too long for their place in {l:?}: {small:?}"
+            );
+        }
+    }
+}

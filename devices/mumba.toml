@@ -1,0 +1,62 @@
+[device]
+codename = "mumba"
+brand = "Motorola"
+
+model = "XT2537-4"
+ab = true
+soc = { hans = "高通骁龙 6s Gen 4", hant = "高通驍龍 6s Gen 4", en = "Qualcomm Snapdragon 6s Gen 4" }
+
+[display]
+width = 1080
+height = 2400
+density = 390
+diagonal = 6.72
+corner_radius = 100
+
+
+stays_on = true
+
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+
+
+load = ["chipone_tddi_v3_mmi", "ilitek_v4_mmi", "qseecom_dlkm", "ktd3136_bl"]
+
+[haptics]
+
+led = "/sys/class/leds/vibrator/brightness"
+strength = { lightest = 0.25, strongest = 0.75 }
+
+[firmware]
+partition = "modem"
+
+[partitions]
+mounted = ["persist"]
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg_a", "fsg_b", "fsc", "persist", "prodpersist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/jiiov",
+    "vendor/fpc",
+    "vendor/.fps",
+    "vendor/.face",
+]
+
+[wipe]
+logs = [
+    "/data/vendor/diag_mdlog/logs",
+    "/data/vendor/ramdump",
+    "/data/vendor/ramdump_ssr",
+    "/data/vendor/tombstones",
+    "/data/vendor/ssrdump",
+    "/data/vendor/bt-ram-dumps",
+    "/data/vendor/ss-ram-dumps",
+    "/data/vendor/dontpanic",
+    "/data/vendor/watchdogd",
+    "/data/vendor/aplogd",
+    "/data/vendor/imslogs",
+    "/data/vendor/tzlogd",
+    "/data/vendor/qms_logs",
+]

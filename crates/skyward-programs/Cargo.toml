@@ -1,0 +1,25 @@
+[package]
+name = "skyward-programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+
+roxmltree = "0.21.2"
+skyward-config = { path = "../skyward-config" }
+
+
+skyward-omapi = { path = "../skyward-omapi" }
+
+[dev-dependencies]
+
+
+skyward-sys = { path = "../skyward-sys" }
+tempfile = "3.27.0"
