@@ -4,7 +4,7 @@
 
 Built by Mirexa
 
-Based on Skyward by Kirk Lin
+Based on [Skyward](https://github.com/kirklin/skyward) by Kirk Lin
 
 ## 功能
 

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Built by Mirexa
 
-Based on Skyward by Kirk Lin
+Based on [Skyward](https://github.com/kirklin/skyward) by Kirk Lin
 
 ## Features
 
