@@ -6,8 +6,6 @@ Built by Mirexa
 
 Based on Skyward by Kirk Lin
 
-Skyward Recovery for XT2537-4 (moto g100s, codename mumba), adapted from Skyward and written in Rust. This is a single-device, pure-offline build: WLAN and online update checks/downloads are removed, and only the local system update merge is kept.
-
 ## Features
 
 - Dual boot beside the installed system
@@ -18,20 +16,6 @@ Skyward Recovery for XT2537-4 (moto g100s, codename mumba), adapted from Skyward
 - File transfer, `adb`, and `fastboot` over USB
 - Wipe data with a clear explanation of what each option erases
 - Search, light and dark themes, and 15 languages
-- Pure offline mode: no WLAN and no online updates; local system update merge only
-
-## Supported device
-
-| Device | Model | Codename |
-| --- | --- | --- |
-| moto g100s | XT2537-4 | `mumba` |
-
-## Building
-
-- Rust toolchain and `aarch64-linux-android` target: see `rust-toolchain.toml`
-- Android NDK r29 and `cargo-ndk`
-- Device configuration: `devices/mumba.toml`
-- Fonts and their licenses: `resources/fonts/`
 
 ## License
 
