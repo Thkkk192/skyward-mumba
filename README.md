@@ -19,4 +19,4 @@ Based on [Skyward](https://github.com/kirklin/skyward) by Kirk Lin
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). See `LICENSE` and the font license files under `resources/fonts/`.
+[GPL-3.0-or-later](LICENSE).
